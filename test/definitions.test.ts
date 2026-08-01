@@ -1,0 +1,27 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { DefinitionStore, validateDag, type GraphDefinition } from "../src/definitions.ts";
+
+const roots: string[] = [];
+afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
+
+describe("definitions", () => {
+  test("rejects cycles", () => {
+    const graph = { id: "cycle", version: "1", nodes: { a: { agent: "x", dependsOn: ["b"] }, b: { agent: "x", dependsOn: ["a"] } } } satisfies GraphDefinition;
+    expect(() => validateDag(graph)).toThrow("cycle");
+  });
+
+  test("installs a graph with its prompt", async () => {
+    const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root);
+    const source = join(root, "source"); await mkdir(join(source, "prompts"), { recursive: true });
+    await writeFile(join(source, "graph.json"), JSON.stringify({ id: "demo", version: "1.0.0", nodes: { work: { agent: "worker", prompt: "./prompts/work.md" } } }));
+    await writeFile(join(source, "prompts", "work.md"), "Do work");
+    const store = new DefinitionStore(join(root, "home"));
+    expect(await store.install("graph", join(source, "graph.json"))).toBe("demo");
+    expect(await store.list("graph")).toEqual(["demo"]);
+    expect((await store.load("graph", "demo")).nodes.work.agent).toBe("worker");
+    expect(await Bun.file(join(root, "home", "definitions", "graphs", "demo", "prompts", "work.md")).text()).toBe("Do work");
+  });
+});

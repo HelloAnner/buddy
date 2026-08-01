@@ -1,0 +1,1 @@
+Read the original task from `../input/run.json` and the developer artifact under `../input/develop/`. Write your verdict to `../outbox/review.md`, then call `graph_submit` with status `success` and output name `review`.

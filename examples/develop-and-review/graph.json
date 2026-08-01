@@ -1,0 +1,25 @@
+{
+  "id": "develop-and-review",
+  "name": "Develop and Review",
+  "version": "1.0.0",
+  "inputs": {
+    "task": {
+      "type": "string",
+      "required": true,
+      "description": "The task for the developer"
+    }
+  },
+  "nodes": {
+    "develop": {
+      "agent": "developer",
+      "prompt": "./prompts/develop.md",
+      "timeoutSeconds": 300
+    },
+    "review": {
+      "agent": "reviewer",
+      "prompt": "./prompts/review.md",
+      "dependsOn": ["develop"],
+      "timeoutSeconds": 300
+    }
+  }
+}

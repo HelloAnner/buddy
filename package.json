@@ -1,0 +1,24 @@
+{
+  "name": "buddy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "buddy": "./dist/buddy"
+  },
+  "scripts": {
+    "build": "bun build src/worker-entry.ts --target bun --packages external --outfile dist/buddy-worker.js && bun build --compile src/cli.ts --outfile dist/buddy",
+    "check": "tsc --noEmit",
+    "test": "bun test",
+    "spike": "bun run src/spike.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "0.83.0",
+    "@earendil-works/pi-tui": "0.83.0",
+    "typebox": "1.3.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "5.9.3"
+  }
+}

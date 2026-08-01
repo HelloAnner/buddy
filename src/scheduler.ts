@@ -1,0 +1,227 @@
+import { createHash } from "node:crypto";
+import { cp, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { BuddyDb, type NodeRow } from "./db.ts";
+import { DefinitionStore, type AgentDefinition, type GraphDefinition } from "./definitions.ts";
+import type { Submission, WorkerJob } from "./worker.ts";
+
+export interface RunInput { kind: "file" | "string"; value: string }
+export type ActivityListener = (event: { type: string; runId: string; nodeId?: string; data?: unknown }) => void;
+
+async function sha256(file: string): Promise<string> {
+  return createHash("sha256").update(await readFile(file)).digest("hex");
+}
+async function hashDirectory(root: string): Promise<string> {
+  const hash = createHash("sha256");
+  const walk = async (directory: string) => {
+    for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(directory, entry.name); hash.update(relative(root, path));
+      if (entry.isDirectory()) await walk(path); else hash.update(await readFile(path));
+    }
+  };
+  await walk(root); return hash.digest("hex");
+}
+
+export class Scheduler {
+  readonly store: DefinitionStore;
+  constructor(readonly home: string, readonly db: BuddyDb, readonly onEvent?: ActivityListener) {
+    this.store = new DefinitionStore(home);
+  }
+  private notify(type: string, runId: string, nodeId?: string, data?: unknown) {
+    this.db.event(runId, type, nodeId, data);
+    this.onEvent?.({ type, runId, nodeId, data });
+  }
+
+  async createRun(graphId: string, supplied: Record<string, RunInput>): Promise<string> {
+    const graph = await this.store.load("graph", graphId);
+    const agents = new Map<string, AgentDefinition>();
+    for (const node of Object.values(graph.nodes)) {
+      if (!agents.has(node.agent)) agents.set(node.agent, await this.store.load("agent", node.agent));
+      const agent = agents.get(node.agent)!;
+      if (node.tools?.some((tool) => !(agent.tools ?? []).includes(tool)))
+        throw new Error(`Node requests tools not allowed by agent ${agent.id}`);
+    }
+    for (const [name, spec] of Object.entries(graph.inputs ?? {})) {
+      if (spec.required && !supplied[name]) throw new Error(`Missing required input: ${name}`);
+      if (supplied[name] && supplied[name].kind !== spec.type) throw new Error(`Input ${name} must be ${spec.type}`);
+    }
+    const runId = crypto.randomUUID();
+    const runDir = join(this.home, "runtime", "runs", runId);
+    const snapshot = join(runDir, "snapshot");
+    await mkdir(join(runDir, "inputs"), { recursive: true });
+    await cp(dirname(this.store.file("graph", graph.id)), join(snapshot, "graph"), { recursive: true });
+    for (const agent of agents.values()) {
+      await cp(dirname(this.store.file("agent", agent.id)), join(snapshot, "agents", agent.id), { recursive: true });
+      for (const skill of agent.skills ?? []) await cp(join(this.home, "definitions", "skills", skill), join(snapshot, "skills", skill), { recursive: true });
+    }
+    const revision = await hashDirectory(snapshot);
+    const inputManifest: Record<string, unknown> = {};
+    for (const [name, input] of Object.entries(supplied)) {
+      if (input.kind === "string") inputManifest[name] = input;
+      else {
+        const target = join(runDir, "inputs", name, basename(input.value));
+        await mkdir(dirname(target), { recursive: true });
+        await cp(resolve(input.value), target, { recursive: true });
+        inputManifest[name] = { kind: "file", path: relative(runDir, target) };
+      }
+    }
+    await writeFile(join(runDir, "inputs.json"), `${JSON.stringify(inputManifest, null, 2)}\n`);
+    const now = new Date().toISOString();
+    this.db.db.transaction(() => {
+      this.db.db.query("insert into runs values(?,?,?,?,?,?,?,?,?)").run(runId, graph.id, graph.version, revision, "PENDING", now, null, null, null);
+      const insert = this.db.db.query("insert into nodes(run_id,node_id,agent_id,status,attempt) values(?,?,?,?,0)");
+      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, node.agent, "PENDING");
+    })();
+    this.notify("run.created", runId, undefined, { graphId });
+    return runId;
+  }
+
+  async execute(runId: string): Promise<void> {
+    const run = this.db.getRun(runId);
+    if (!run) throw new Error(`Unknown run: ${runId}`);
+    const graph = JSON.parse(await readFile(join(this.home, "runtime", "runs", runId, "snapshot", "graph", "graph.json"), "utf8")) as GraphDefinition;
+    this.db.db.query("update runs set status='RUNNING',started_at=? where id=?").run(new Date().toISOString(), runId);
+    this.notify("run.started", runId);
+    try {
+      const completed = new Set<string>();
+      while (completed.size < Object.keys(graph.nodes).length) {
+        if (this.db.getRun(runId)?.status === "CANCELED") throw new Error("Run canceled");
+        const rows = this.db.listNodes(runId);
+        const failed = rows.find((row) => row.status === "FAILED");
+        if (failed) throw new Error(`Node failed: ${failed.node_id}: ${failed.error}`);
+        for (const row of rows) if (row.status === "SUCCEEDED") completed.add(row.node_id);
+        if (completed.size === Object.keys(graph.nodes).length) break;
+        const ready = Object.entries(graph.nodes).filter(([id, node]) => !completed.has(id)
+          && rows.find((row) => row.node_id === id)?.status === "PENDING"
+          && (node.dependsOn ?? []).every((dependency) => completed.has(dependency)));
+        if (!ready.length) throw new Error("No runnable nodes remain");
+        await Promise.all(ready.map(([id]) => this.executeNode(runId, graph, id)));
+      }
+      const dependedOn = new Set(Object.values(graph.nodes).flatMap((node) => node.dependsOn ?? []));
+      for (const id of Object.keys(graph.nodes).filter((id) => !dependedOn.has(id))) {
+        const row = this.db.listNodes(runId).find((item) => item.node_id === id)!;
+        await cp(join(this.home, "runtime", "runs", runId, "nodes", id, "attempts", String(row.attempt), "outputs"), join(this.home, "runtime", "runs", runId, "deliverables", id), { recursive: true });
+      }
+      this.db.db.query("update runs set status='SUCCEEDED',finished_at=? where id=?").run(new Date().toISOString(), runId);
+      this.notify("run.succeeded", runId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.db.getRun(runId)?.status === "CANCELED") {
+        this.db.db.query("update runs set finished_at=?,error=? where id=?").run(new Date().toISOString(), message, runId);
+        this.notify("run.canceled", runId);
+      } else {
+        this.db.db.query("update runs set status='FAILED',finished_at=?,error=? where id=?").run(new Date().toISOString(), message, runId);
+        this.notify("run.failed", runId, undefined, { error: message });
+      }
+      throw error;
+    }
+  }
+
+  private async executeNode(runId: string, graph: GraphDefinition, nodeId: string): Promise<void> {
+    const node = graph.nodes[nodeId];
+    const agent = JSON.parse(await readFile(join(this.home, "runtime", "runs", runId, "snapshot", "agents", node.agent, "agent.json"), "utf8")) as AgentDefinition;
+    const maxAttempts = node.retry?.maxAttempts ?? 1;
+    let lastError = "Unknown failure";
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const attemptDir = join(this.home, "runtime", "runs", runId, "nodes", nodeId, "attempts", String(attempt));
+      await Promise.all(["input", "workspace", "outbox", "outputs", "logs", "session"].map((name) => mkdir(join(attemptDir, name), { recursive: true })));
+      await cp(join(this.home, "runtime", "runs", runId, "inputs"), join(attemptDir, "input", "run"), { recursive: true });
+      await cp(join(this.home, "runtime", "runs", runId, "inputs.json"), join(attemptDir, "input", "run.json"));
+      for (const dependency of node.dependsOn ?? []) {
+        const row = this.db.listNodes(runId).find((item) => item.node_id === dependency)!;
+        await cp(join(this.home, "runtime", "runs", runId, "nodes", dependency, "attempts", String(row.attempt), "outputs"), join(attemptDir, "input", dependency), { recursive: true });
+      }
+      const started = new Date().toISOString();
+      this.db.db.query("update nodes set status='RUNNING',attempt=?,started_at=?,error=null where run_id=? and node_id=?").run(attempt, started, runId, nodeId);
+      this.db.db.query("insert into attempts values(?,?,?,?,?,?,?)").run(runId, nodeId, attempt, "RUNNING", started, null, null);
+      this.notify("node.started", runId, nodeId, { attempt });
+      try {
+        const result = await this.spawnWorker(runId, nodeId, attemptDir, graph, agent);
+        if (!result.ok) throw new Error(result.submission?.summary || "Agent submitted failure");
+        await this.commitOutputs(runId, nodeId, attempt, attemptDir, result.submission!);
+        const finished = new Date().toISOString();
+        this.db.db.query("update attempts set status='SUCCEEDED',finished_at=? where run_id=? and node_id=? and number=?").run(finished, runId, nodeId, attempt);
+        this.db.db.query("update nodes set status='SUCCEEDED',finished_at=?,activity=? where run_id=? and node_id=?").run(finished, result.submission?.summary ?? "Completed", runId, nodeId);
+        this.notify("node.succeeded", runId, nodeId, { attempt });
+        return;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+        const finished = new Date().toISOString();
+        this.db.db.query("update attempts set status='FAILED',finished_at=?,error=? where run_id=? and node_id=? and number=?").run(finished, lastError, runId, nodeId, attempt);
+        if (attempt < maxAttempts) this.notify("node.retrying", runId, nodeId, { attempt, error: lastError });
+      }
+    }
+    this.db.db.query("update nodes set status='FAILED',finished_at=?,error=? where run_id=? and node_id=?").run(new Date().toISOString(), lastError, runId, nodeId);
+    this.notify("node.failed", runId, nodeId, { error: lastError });
+  }
+
+  private async spawnWorker(runId: string, nodeId: string, attemptDir: string, graph: GraphDefinition, agent: AgentDefinition): Promise<{ ok: boolean; submission?: Submission }> {
+    const node = graph.nodes[nodeId];
+    const snapshot = join(this.home, "runtime", "runs", runId, "snapshot");
+    const graphDir = join(snapshot, "graph");
+    const agentDir = join(snapshot, "agents", agent.id);
+    const systemPrompt = agent.systemPrompt ? await readFile(resolve(agentDir, agent.systemPrompt), "utf8") : `You are ${agent.name ?? agent.id}.`;
+    const task = node.prompt ? await readFile(resolve(graphDir, node.prompt), "utf8") : `Execute workflow node ${nodeId}.`;
+    const skills = (agent.skills ?? []).map((id) => ({ id, file: join(snapshot, "skills", id, "SKILL.md") }));
+    const job: WorkerJob = {
+      cwd: join(attemptDir, "workspace"), agentDir: join(this.home, "runtime", "pi"), systemPrompt,
+      prompt: `${task}\n\nInputs are in ../input. Write outputs under ../outbox.`,
+      tools: node.tools ?? agent.tools ?? [], skills, model: agent.model, thinkingLevel: agent.thinkingLevel,
+    };
+    const jobFile = join(attemptDir, "job.json");
+    await writeFile(jobFile, JSON.stringify(job));
+    const packagedWorker = join(dirname(process.execPath), "buddy-worker.js");
+    const worker = await Bun.file(packagedWorker).exists() ? packagedWorker : join(import.meta.dir, "worker-entry.ts");
+    const proc = Bun.spawn(["bun", worker, jobFile], { stdout: "pipe", stderr: "pipe", env: process.env });
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; proc.kill(); }, (node.timeoutSeconds ?? 3600) * 1000);
+    const cancellation = setInterval(() => { if (this.db.getRun(runId)?.status === "CANCELED") proc.kill(); }, 250);
+    let final: { ok: boolean; submission?: Submission } | undefined;
+    const reader = proc.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += value;
+      let newline;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        const event = JSON.parse(line) as { type: string; activity?: string; ok?: boolean; submission?: Submission };
+        if (event.type === "activity") {
+          this.db.db.query("update nodes set activity=? where run_id=? and node_id=?").run(event.activity ?? null, runId, nodeId);
+          this.notify("node.activity", runId, nodeId, { activity: event.activity });
+        }
+        if (event.type === "result") final = { ok: Boolean(event.ok), submission: event.submission };
+      }
+    }
+    const code = await proc.exited;
+    clearTimeout(timeout); clearInterval(cancellation);
+    if (timedOut) throw new Error(`Node timed out after ${node.timeoutSeconds ?? 3600}s`);
+    if (this.db.getRun(runId)?.status === "CANCELED") throw new Error("Run canceled");
+    if (code !== 0) throw new Error((await new Response(proc.stderr).text()).trim() || `Worker exited ${code}`);
+    if (!final) throw new Error("Worker returned no result");
+    return final;
+  }
+
+  private async commitOutputs(runId: string, nodeId: string, attempt: number, attemptDir: string, submission: Submission): Promise<void> {
+    const outbox = resolve(attemptDir, "outbox");
+    const manifest: Array<Record<string, unknown>> = [];
+    for (const [name, supplied] of Object.entries(submission.outputs)) {
+      const source = resolve(outbox, supplied.replace(/^outbox\//, ""));
+      if (source !== outbox && !source.startsWith(`${outbox}/`)) throw new Error(`Output escapes outbox: ${supplied}`);
+      const info = await stat(source);
+      if (!info.isFile()) throw new Error(`Output is not a file: ${supplied}`);
+      const target = join(attemptDir, "outputs", name, basename(source));
+      await mkdir(dirname(target), { recursive: true });
+      await rename(source, target);
+      const digest = await sha256(target);
+      const id = `${runId}:${nodeId}:${attempt}:${name}`;
+      const createdAt = new Date().toISOString();
+      const mediaType = Bun.file(target).type || null;
+      this.db.db.query("insert into artifacts values(?,?,?,?,?,?,?,?,?,?)").run(id, runId, nodeId, attempt, name, target, mediaType, info.size, digest, createdAt);
+      manifest.push({ id, name, path: relative(join(attemptDir, "outputs"), target), producer: { runId, nodeId, attempt }, mediaType, size: info.size, sha256: digest, createdAt });
+    }
+    await writeFile(join(attemptDir, "outputs", "manifest.json"), `${JSON.stringify({ summary: submission.summary, artifacts: manifest }, null, 2)}\n`);
+  }
+}

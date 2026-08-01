@@ -1,0 +1,1 @@
+Read the task from `../input/run.json`. Write a short implementation plan with a small TypeScript example to `../outbox/solution.md`, then call `graph_submit` with status `success` and output name `solution`.
