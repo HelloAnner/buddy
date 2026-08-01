@@ -13,6 +13,17 @@ describe("definitions", () => {
     expect(() => validateDag(graph)).toThrow("cycle");
   });
 
+  test("installs a custom tool package", async () => {
+    const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root);
+    const source = join(root, "tool"); await mkdir(source, { recursive: true });
+    await writeFile(join(source, "tool.json"), JSON.stringify({ id: "echo_text", version: "1.0.0", entry: "./index.ts", description: "Echo text" }));
+    await writeFile(join(source, "index.ts"), "export default () => ({ name: 'echo_text' });\n");
+    const store = new DefinitionStore(join(root, "home"));
+    expect(await store.install("tool", join(source, "tool.json"))).toBe("echo_text");
+    expect((await store.load("tool", "echo_text")).entry).toBe("./index.ts");
+    expect(await Bun.file(join(root, "home", "definitions", "tools", "echo_text", "index.ts")).exists()).toBeTrue();
+  });
+
   test("installs a graph with its prompt", async () => {
     const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root);
     const source = join(root, "source"); await mkdir(join(source, "prompts"), { recursive: true });

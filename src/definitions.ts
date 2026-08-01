@@ -36,10 +36,19 @@ export const AgentSchema = Type.Object({
   tools: Type.Optional(Type.Array(Type.String())),
   skills: Type.Optional(Type.Array(Type.String())),
 });
+export const ToolSchema = Type.Object({
+  id: Type.String({ pattern: "^[a-z][a-z0-9_]*$" }),
+  name: Type.Optional(Type.String()),
+  version: Type.String(),
+  entry: Type.String({ pattern: "^\\./" }),
+  description: Type.String(),
+  permissions: Type.Optional(Type.Array(Type.String())),
+});
 
 export type GraphDefinition = Static<typeof GraphSchema>;
 export type AgentDefinition = Static<typeof AgentSchema>;
-export type DefinitionKind = "graph" | "agent";
+export type ToolManifest = Static<typeof ToolSchema>;
+export type DefinitionKind = "graph" | "agent" | "tool";
 
 function assertSchema<T>(schema: any, value: unknown, label: string): asserts value is T {
   if (Value.Check(schema, value)) return;
@@ -47,9 +56,9 @@ function assertSchema<T>(schema: any, value: unknown, label: string): asserts va
   throw new Error(`${label} is invalid:\n${errors}`);
 }
 
-export async function readDefinition<T extends DefinitionKind>(kind: T, file: string): Promise<T extends "graph" ? GraphDefinition : AgentDefinition> {
+export async function readDefinition<T extends DefinitionKind>(kind: T, file: string): Promise<T extends "graph" ? GraphDefinition : T extends "agent" ? AgentDefinition : ToolManifest> {
   const value: unknown = JSON.parse(await readFile(file, "utf8"));
-  assertSchema(kind === "graph" ? GraphSchema : AgentSchema, value, file);
+  assertSchema(kind === "graph" ? GraphSchema : kind === "agent" ? AgentSchema : ToolSchema, value, file);
   if (kind === "graph") validateDag(value as GraphDefinition);
   return value as never;
 }
@@ -84,19 +93,23 @@ export class DefinitionStore {
 
   load(kind: "graph", id: string): Promise<GraphDefinition>;
   load(kind: "agent", id: string): Promise<AgentDefinition>;
+  load(kind: "tool", id: string): Promise<ToolManifest>;
   load(kind: DefinitionKind, id: string) { return readDefinition(kind as never, this.file(kind, id)); }
 
   async install(kind: DefinitionKind, source: string, overwrite = false): Promise<string> {
     const sourceFile = resolve(source);
-    const definition = await readDefinition(kind as never, sourceFile) as GraphDefinition | AgentDefinition;
+    const definition = await readDefinition(kind as never, sourceFile) as GraphDefinition | AgentDefinition | ToolManifest;
     const target = join(this.root(kind), definition.id);
     const staging = `${target}.tmp-${crypto.randomUUID()}`;
     if (!overwrite && await Bun.file(this.file(kind, definition.id)).exists()) throw new Error(`${kind} already exists: ${definition.id}`);
     await mkdir(staging, { recursive: true });
-    await cp(sourceFile, join(staging, `${kind}.json`));
+    if (kind === "tool") await cp(dirname(sourceFile), staging, { recursive: true });
+    else await cp(sourceFile, join(staging, `${kind}.json`));
     const relativeFiles = kind === "agent"
       ? [(definition as AgentDefinition).systemPrompt]
-      : Object.values((definition as GraphDefinition).nodes).map((node) => node.prompt);
+      : kind === "graph"
+        ? Object.values((definition as GraphDefinition).nodes).map((node) => node.prompt)
+        : [(definition as ToolManifest).entry];
     for (const relative of relativeFiles.filter((path): path is string => Boolean(path?.startsWith("./")))) {
       const from = resolve(dirname(sourceFile), relative);
       const to = resolve(staging, relative);
@@ -127,5 +140,6 @@ export async function writeSchemas(directory: string): Promise<void> {
   await Promise.all([
     writeFile(join(directory, "graph.schema.json"), `${JSON.stringify(GraphSchema, null, 2)}\n`),
     writeFile(join(directory, "agent.schema.json"), `${JSON.stringify(AgentSchema, null, 2)}\n`),
+    writeFile(join(directory, "tool.schema.json"), `${JSON.stringify(ToolSchema, null, 2)}\n`),
   ]);
 }

@@ -1,0 +1,8 @@
+{
+  "id": "text_transform",
+  "name": "Text Transform",
+  "version": "1.0.0",
+  "entry": "./index.ts",
+  "description": "Transform text to uppercase or lowercase",
+  "permissions": []
+}

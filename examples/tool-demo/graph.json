@@ -1,0 +1,15 @@
+{
+  "id": "tool-demo",
+  "name": "Custom Tool Demo",
+  "version": "1.0.0",
+  "inputs": {
+    "text": { "type": "string", "required": true }
+  },
+  "nodes": {
+    "transform": {
+      "agent": "tool-agent",
+      "prompt": "./prompt.md",
+      "timeoutSeconds": 180
+    }
+  }
+}

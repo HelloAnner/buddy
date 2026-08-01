@@ -7,6 +7,7 @@ import { buddyHome } from "./paths.ts";
 import { BuddyDb } from "./db.ts";
 import { DefinitionStore, readDefinition, writeSchemas, type DefinitionKind } from "./definitions.ts";
 import { Scheduler, type RunInput } from "./scheduler.ts";
+import { readSkill, SkillStore } from "./skills.ts";
 import { collectInputs, selectWorkflow, showRun } from "./tui.ts";
 
 const VERSION = "0.1.0";
@@ -37,9 +38,9 @@ function pairs(values: string[], kind: RunInput["kind"]): Record<string, RunInpu
 
 async function definitions(kind: DefinitionKind, action?: string) {
   const store = new DefinitionStore(home);
-  const noun = kind === "graph" ? "workflow" : "agent";
+  const noun = kind === "graph" ? "workflow" : kind;
   if (!action || action === "help") {
-    console.log(kind === "graph" ? workflowHelp : agentHelp); return;
+    console.log(kind === "graph" ? workflowHelp : kind === "agent" ? agentHelp : toolHelp); return;
   }
   switch (action) {
     case "list":
@@ -63,6 +64,25 @@ async function definitions(kind: DefinitionKind, action?: string) {
       console.log(await store.export(kind, id, option("--output"))); return;
     }
     default: throw new Error(`Unknown ${noun} command: ${action ?? ""}`);
+  }
+}
+
+async function skills(action?: string) {
+  const store = new SkillStore(home);
+  if (!action || action === "help") { console.log(skillHelp); return; }
+  switch (action) {
+    case "list": for (const id of await store.list()) console.log(id); return;
+    case "validate": {
+      const file = args[2]; if (!file) throw new Error("Usage: buddy skill validate <SKILL.md>");
+      console.log(`Valid skill: ${(await readSkill(file)).name}`); return;
+    }
+    case "create": case "update": {
+      const file = option("--file"); if (!file) throw new Error(`Usage: buddy skill ${action} --file <SKILL.md>`);
+      const id = await store.install(file, action === "update"); console.log(`${action === "create" ? "Created" : "Updated"} skill: ${id}`); return;
+    }
+    case "delete": { const id = args[2]; if (!id) throw new Error("Usage: buddy skill delete <id>"); await store.remove(id); console.log(`Deleted skill: ${id}`); return; }
+    case "export": { const id = args[2]; if (!id) throw new Error("Usage: buddy skill export <id>"); console.log(await store.export(id, option("--output"))); return; }
+    default: throw new Error(`Unknown skill command: ${action}`);
   }
 }
 
@@ -93,6 +113,8 @@ async function main() {
     case "version": console.log(`buddy ${VERSION}`); return;
     case "workflow": return definitions("graph", args[1]);
     case "agent": return definitions("agent", args[1]);
+    case "tool": return definitions("tool", args[1]);
+    case "skill": return skills(args[1]);
     case "run": return run(args[1]);
     case "attach": {
       const id = args[1]; if (!id) throw new Error("Usage: buddy attach <run-id>");
@@ -132,6 +154,8 @@ async function main() {
       if (args.includes("--json")) console.log(JSON.stringify(commandReference, null, 2));
       else if (args[1] === "workflow") console.log(workflowHelp);
       else if (args[1] === "agent") console.log(agentHelp);
+      else if (args[1] === "tool") console.log(toolHelp);
+      else if (args[1] === "skill") console.log(skillHelp);
       else if (args[1] === "run") console.log(runHelp);
       else if (args[1] === "ai" || args[1] === "all") console.log(aiHelp);
       else console.log(help);
@@ -140,7 +164,7 @@ async function main() {
     default: throw new Error(`Unknown command: ${args[0]}\n\n${help}`);
   }
 }
-const help = `buddy ${VERSION} — deterministic Agent workflows\n\nUsage:\n  buddy                              Select and run a workflow in the TUI\n  buddy run <workflow> [options]     Start one workflow\n  buddy workflow <command>           Manage workflow definitions\n  buddy agent <command>              Manage reusable agents\n  buddy status <run-id> [--json]     Inspect a Run\n  buddy logs <run-id>                Print the event stream\n  buddy attach <run-id>              Open a Run Center\n  buddy cancel <run-id>              Cancel a Run\n  buddy auth import-pi               Import local Pi credentials\n  buddy init | home | schema | version\n\nHelp for humans and coding agents:\n  buddy help ai                      Complete authoring and lifecycle guide\n  buddy help workflow               Workflow JSON rules and example\n  buddy help agent                  Agent JSON rules and example\n  buddy help run                    Run options and automation\n  buddy help --json                  Machine-readable command reference`;
+const help = `buddy ${VERSION} — deterministic Agent workflows\n\nUsage:\n  buddy                              Select and run a workflow in the TUI\n  buddy run <workflow> [options]     Start one workflow\n  buddy workflow <command>           Manage workflow definitions\n  buddy agent <command>              Manage reusable agents\n  buddy tool <command>               Manage executable Tools\n  buddy skill <command>              Manage instructional Skills\n  buddy status <run-id> [--json]     Inspect a Run\n  buddy logs <run-id>                Print the event stream\n  buddy attach <run-id>              Open a Run Center\n  buddy cancel <run-id>              Cancel a Run\n  buddy auth import-pi               Import local Pi credentials\n  buddy init | home | schema | version\n\nHelp for humans and coding agents:\n  buddy help ai                      Complete authoring and lifecycle guide\n  buddy help workflow               Workflow JSON rules and example\n  buddy help agent                  Agent JSON rules and example\n  buddy help tool                   Tool package rules and example\n  buddy help skill                  Skill package rules\n  buddy help run                    Run options and automation\n  buddy help --json                  Machine-readable command reference`;
 
 const workflowHelp = `Create a Buddy workflow\n\n1. Create a directory containing graph.json and optional prompt files.\n2. Run: buddy workflow validate ./graph.json\n3. Run: buddy workflow create --file ./graph.json\n\nExample graph.json:\n{
   "id": "develop-and-review",
@@ -161,7 +185,26 @@ const agentHelp = `Create a Buddy agent\n\n1. Create a directory containing agen
   "thinkingLevel": "medium",
   "systemPrompt": "./SYSTEM.md",
   "tools": ["read", "grep", "find", "ls", "write", "edit", "bash"]
-}\n\nRules:\n- Agent definitions are global and reusable across workflows.\n- model is default or provider/model.\n- systemPrompt is relative to agent.json and copied on install.\n- tools define maximum permissions; a Graph Node cannot add more.\n- skills reference <BUDDY_HOME>/definitions/skills/<id>/SKILL.md.\n- graph_submit is injected by Buddy automatically.`;
+}\n\nRules:\n- Agent definitions are global and reusable across workflows.\n- Every Agent inherits the bundled Pi SDK default prompt; systemPrompt is appended after it.\n- Buddy does not automatically load ~/.pi; all resources come from ~/.buddy.\n- model is default or provider/model.\n- systemPrompt is relative to agent.json and copied on install.\n- tools define maximum permissions; a Graph Node cannot add more.\n- skills reference <BUDDY_HOME>/definitions/skills/<id>/SKILL.md.\n- graph_submit is injected by Buddy automatically.`;
+
+const skillHelp = `Create a Buddy Skill\n\nA Skill follows the Agent Skills standard:\n  my-skill/SKILL.md\n  my-skill/scripts/\n  my-skill/references/\n\nSKILL.md starts with YAML frontmatter:\n---\nname: my-skill\ndescription: What it does and when the Agent should use it.\n---\n\n# Instructions\n...\n\nCommands:\n  buddy skill validate ./my-skill/SKILL.md\n  buddy skill create --file ./my-skill/SKILL.md\n  buddy skill update --file ./my-skill/SKILL.md\n  buddy skill list|export|delete\n\nThe complete Skill directory is copied into ~/.buddy and frozen into Runs that reference it.`;
+
+const toolHelp = `Create a Buddy Tool\n\nA custom Tool is an executable TypeScript package:\n  my_tool/tool.json\n  my_tool/index.ts\n\ntool.json:\n{
+  "id": "business_query",
+  "name": "Business Query",
+  "version": "1.0.0",
+  "entry": "./index.ts",
+  "description": "Query business records",
+  "permissions": ["network"]
+}\n\nindex.ts:\nexport default ({ defineTool, Type }) => defineTool({
+  name: "business_query",
+  label: "Business Query",
+  description: "Query business records",
+  parameters: Type.Object({ query: Type.String() }),
+  async execute(_id, params) {
+    return { content: [{ type: "text", text: params.query }], details: {} };
+  }
+});\n\nInstall:\n  buddy tool validate ./my_tool/tool.json\n  buddy tool create --file ./my_tool/tool.json\n\nRules:\n- The manifest ID and exported Tool name must match.\n- The entry must remain inside the Tool package.\n- The entry default-exports a factory receiving Buddy-provided defineTool and Type.\n- Tool code executes with Worker permissions; install only trusted code.\n- Only Tools explicitly referenced by the active Agent/Node are loaded.\n- The whole Tool package is frozen into the Run Snapshot.`;
 
 const runHelp = `Run a workflow\n\nInteractive:\n  buddy                         Select a workflow, fill inputs, open Run Center\n  buddy run <workflow>          Skip workflow selection\n  buddy attach <run-id>         Reopen a Run Center\n\nAutomation:\n  buddy run <workflow> --no-ui --value name=value --file name=/path\n  buddy status <run-id> --json\n  buddy logs <run-id>\n  buddy cancel <run-id>\n\nOptions:\n- --value name=value supplies a string input; repeat for multiple values.\n- --file name=/path imports and freezes a file input; repeat as needed.\n- --no-ui rejects missing required inputs instead of prompting.\n- A successful command exits 0; validation or Run failure exits non-zero.`;
 
@@ -173,6 +216,10 @@ const commandReference = {
     { command: "buddy init", purpose: "Initialize global storage and schemas" },
     { command: "buddy agent help", purpose: "Show Agent authoring rules" },
     { command: "buddy agent list|validate|create|update|export|delete", purpose: "Manage Agent definitions" },
+    { command: "buddy tool help", purpose: "Show executable Tool package rules" },
+    { command: "buddy tool list|validate|create|update|export|delete", purpose: "Manage Tool packages" },
+    { command: "buddy skill help", purpose: "Show Agent Skill package rules" },
+    { command: "buddy skill list|validate|create|update|export|delete", purpose: "Manage Skill packages" },
     { command: "buddy workflow help", purpose: "Show Workflow authoring rules" },
     { command: "buddy workflow list|validate|create|update|export|delete", purpose: "Manage Workflow definitions" },
     { command: "buddy run <id> [--value k=v] [--file k=p] [--no-ui]", purpose: "Create and execute a Run" },
@@ -183,9 +230,9 @@ const commandReference = {
     { command: "buddy schema", purpose: "Print JSON Schema directory" },
     { command: "buddy auth import-pi", purpose: "Explicitly import existing local Pi credentials" },
   ],
-  authoringOrder: ["Create/install Agents", "Create/validate/install Workflow", "Run Workflow", "Inspect status and artifacts"],
+  authoringOrder: ["Create/install custom Tools and Skills", "Create/install Agents", "Create/validate/install Workflow", "Run Workflow", "Inspect status and artifacts"],
 };
 
-const aiHelp = `Buddy guide for coding agents\n\nBuddy is file-defined. Do not edit ~/.buddy/runtime or state.db directly. Use CLI commands for definitions and Runs.\n\nRecommended lifecycle:\n1. Inspect: buddy help --json\n2. Inspect schemas: buddy schema\n3. Author and install every referenced Agent.\n4. Author graph.json and prompt files.\n5. Validate before create/update.\n6. Run with --no-ui and explicit inputs.\n7. Parse the Run ID from stdout, then use status --json and logs.\n\n${agentHelp}\n\n${workflowHelp}\n\n${runHelp}`;
+const aiHelp = `Buddy guide for coding agents\n\nBuddy is file-defined. Do not edit ~/.buddy/runtime or state.db directly. Use CLI commands for definitions and Runs.\n\nRecommended lifecycle:\n1. Inspect: buddy help --json\n2. Inspect schemas: buddy schema\n3. Author and install every custom Tool and Skill.\n4. Author and install every referenced Agent.\n5. Author graph.json and prompt files.\n6. Validate before create/update.\n7. Run with --no-ui and explicit inputs.\n8. Parse the Run ID from stdout, then use status --json and logs.\n\n${toolHelp}\n\n${skillHelp}\n\n${agentHelp}\n\n${workflowHelp}\n\n${runHelp}`;
 
 main().catch((error) => { console.error(`buddy: ${error instanceof Error ? error.message : error}`); process.exitCode = 1; });

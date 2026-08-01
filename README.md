@@ -11,7 +11,7 @@
 
 A local-first CLI and TUI for building reusable, file-defined DAG workflows from isolated AI agents.
 
-[Philosophy](#graph-engineering) · [Quick start](#quick-start) · [How it works](#how-it-works) · [CLI](#two-ways-to-run) · [Design](GRAPH_ENGINEERING_DESIGN.md)
+[Philosophy](#graph-engineering) · [Quick start](#quick-start) · [How it works](#how-it-works) · [CLI](#two-ways-to-run) · [Docs](docs/README.md) · [Design](docs/graph-engineering-design.md)
 
 </div>
 
@@ -64,7 +64,7 @@ flowchart LR
     end
 ```
 
-Each Node runs a reusable Agent through the Pi SDK. The Agent must finish with `graph_submit`; a normal model response or process exit is not success. Buddy verifies submitted files, generates SHA-256 artifact manifests, commits state, and only then unlocks downstream Nodes.
+Each Node runs a reusable Agent through Buddy's embedded Pi SDK; users do not need a separate Pi installation. The SDK's version-matched default coding prompt is preserved, then the Agent's `SYSTEM.md` and Buddy submission protocol are appended. Tools, Skills, models, and credentials are controlled under `~/.buddy` without implicitly scanning `~/.pi`. The Agent must finish with `graph_submit`; a normal model response or process exit is not success. Buddy verifies submitted files, generates SHA-256 artifact manifests, commits state, and only then unlocks downstream Nodes.
 
 ## Project status
 
@@ -90,7 +90,7 @@ buddy init
 
 `make install` runs checks and tests, builds Buddy, and installs it under `~/.local`. Ensure `~/.local/bin` is in your `PATH`. Use `PREFIX=/path` to choose another location.
 
-For local Pi-based development, import existing Pi credentials explicitly:
+Buddy accepts normal provider environment variables and stores its own credentials under `~/.buddy/runtime/pi`. Existing Pi credentials can optionally be imported once for development; Buddy does not read `~/.pi` during normal execution:
 
 ```bash
 buddy auth import-pi
@@ -99,6 +99,7 @@ buddy auth import-pi
 ### Install the example workflow
 
 ```bash
+buddy skill create --file examples/skills/concise-review/SKILL.md
 buddy agent create --file examples/developer/agent.json
 buddy agent create --file examples/reviewer/agent.json
 buddy workflow create --file examples/develop-and-review/graph.json
@@ -179,6 +180,8 @@ Use the built-in, machine-readable guidance when authoring definitions:
 ```bash
 buddy help ai
 buddy help --json
+buddy tool help
+buddy skill help
 buddy agent help
 buddy workflow help
 buddy schema
@@ -209,7 +212,7 @@ bun test
 bun run build
 ```
 
-The full architecture, decisions, scope, and open questions are documented in [`GRAPH_ENGINEERING_DESIGN.md`](GRAPH_ENGINEERING_DESIGN.md).
+The full architecture and decisions are documented in [`docs/graph-engineering-design.md`](docs/graph-engineering-design.md). Current shipped and deferred behavior is tracked in [`docs/implementation-status.md`](docs/implementation-status.md).
 
 ## Contributing
 

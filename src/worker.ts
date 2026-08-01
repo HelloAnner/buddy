@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
+import { readSkill } from "./skills.ts";
 import {
   createAgentSession,
   createSyntheticSourceInfo,
@@ -19,6 +21,7 @@ export interface WorkerJob {
   prompt: string;
   tools: string[];
   skills: Array<{ id: string; file: string }>;
+  customTools: Array<{ id: string; manifest: string }>;
   model?: string;
   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 }
@@ -43,20 +46,38 @@ export async function runWorker(jobFile: string): Promise<void> {
       return { content: [{ type: "text", text: "Submission received." }], details: params, terminate: true };
     },
   });
-  const skills: Skill[] = job.skills.map(({ id, file }) => ({
-    name: id,
-    description: `Instructions for ${id}`,
-    filePath: file,
-    baseDir: resolve(file, ".."),
-    sourceInfo: createSyntheticSourceInfo(file, { source: "buddy" }),
-    disableModelInvocation: false,
+  const customTools = await Promise.all(job.customTools.map(async ({ id, manifest }) => {
+    const metadata = JSON.parse(await readFile(manifest, "utf8")) as { id: string; entry: string };
+    if (metadata.id !== id) throw new Error(`Tool manifest ID mismatch: ${id}`);
+    const root = dirname(manifest);
+    const entry = resolve(root, metadata.entry);
+    if (!entry.startsWith(`${root}/`)) throw new Error(`Tool entry escapes package: ${metadata.entry}`);
+    const module = await import(`${pathToFileURL(entry).href}?revision=${crypto.randomUUID()}`) as {
+      default?: (api: { defineTool: typeof defineTool; Type: typeof Type }) => unknown;
+    };
+    if (typeof module.default !== "function") throw new Error(`Tool ${id} must default-export a factory function`);
+    const tool = module.default({ defineTool, Type }) as { name?: string };
+    if (tool?.name !== id) throw new Error(`Tool ${id} exports name ${tool?.name ?? "(missing)"}`);
+    return tool;
+  }));
+  const skills: Skill[] = await Promise.all(job.skills.map(async ({ id, file }) => {
+    const skill = await readSkill(file);
+    if (skill.name !== id) throw new Error(`Skill name mismatch: ${id}`);
+    return {
+      name: id,
+      description: skill.description,
+      filePath: file,
+      baseDir: skill.baseDir,
+      sourceInfo: createSyntheticSourceInfo(file, { source: "buddy" }),
+      disableModelInvocation: false,
+    };
   }));
   const settings = SettingsManager.inMemory({ retry: { enabled: true, maxRetries: 2 } });
   const loader = new DefaultResourceLoader({
     cwd: job.cwd,
     agentDir: job.agentDir,
     settingsManager: settings,
-    systemPromptOverride: () => `${job.systemPrompt}\n\nYou are executing one Buddy workflow node. Work only inside the current workspace. Put deliverables in ./outbox and finish by calling graph_submit.`,
+    systemPromptOverride: (base) => `${base}\n\n${job.systemPrompt}\n\nYou are executing one Buddy workflow node. The current directory is the Attempt workspace. Read frozen inputs from ../input, write deliverables to ../outbox, and finish by calling graph_submit with paths relative to that outbox.`,
     skillsOverride: () => ({ skills, diagnostics: [] }),
     agentsFilesOverride: () => ({ agentsFiles: [] }),
     promptsOverride: () => ({ prompts: [], diagnostics: [] }),
@@ -80,8 +101,8 @@ export async function runWorker(jobFile: string): Promise<void> {
     model,
     thinkingLevel: job.thinkingLevel,
     modelRuntime,
-    tools: [...job.tools, "graph_submit"],
-    customTools: [submit],
+    tools: [...new Set([...job.tools, "graph_submit"])],
+    customTools: [submit, ...customTools] as never[],
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(job.cwd),
     settingsManager: settings,

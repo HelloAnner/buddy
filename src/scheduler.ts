@@ -4,9 +4,11 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { BuddyDb, type NodeRow } from "./db.ts";
 import { DefinitionStore, type AgentDefinition, type GraphDefinition } from "./definitions.ts";
 import type { Submission, WorkerJob } from "./worker.ts";
+import { SkillStore } from "./skills.ts";
 
 export interface RunInput { kind: "file" | "string"; value: string }
 export type ActivityListener = (event: { type: string; runId: string; nodeId?: string; data?: unknown }) => void;
+const PI_BUILTIN_TOOLS = new Set(["read", "write", "edit", "bash", "grep", "find", "ls", "graph_submit"]);
 
 async function sha256(file: string): Promise<string> {
   return createHash("sha256").update(await readFile(file)).digest("hex");
@@ -35,11 +37,14 @@ export class Scheduler {
   async createRun(graphId: string, supplied: Record<string, RunInput>): Promise<string> {
     const graph = await this.store.load("graph", graphId);
     const agents = new Map<string, AgentDefinition>();
+    const skills = new SkillStore(this.home);
     for (const node of Object.values(graph.nodes)) {
       if (!agents.has(node.agent)) agents.set(node.agent, await this.store.load("agent", node.agent));
       const agent = agents.get(node.agent)!;
       if (node.tools?.some((tool) => !(agent.tools ?? []).includes(tool)))
         throw new Error(`Node requests tools not allowed by agent ${agent.id}`);
+      for (const tool of agent.tools ?? []) if (!PI_BUILTIN_TOOLS.has(tool)) await this.store.load("tool", tool);
+      for (const skill of agent.skills ?? []) await skills.load(skill);
     }
     for (const [name, spec] of Object.entries(graph.inputs ?? {})) {
       if (spec.required && !supplied[name]) throw new Error(`Missing required input: ${name}`);
@@ -53,6 +58,8 @@ export class Scheduler {
     for (const agent of agents.values()) {
       await cp(dirname(this.store.file("agent", agent.id)), join(snapshot, "agents", agent.id), { recursive: true });
       for (const skill of agent.skills ?? []) await cp(join(this.home, "definitions", "skills", skill), join(snapshot, "skills", skill), { recursive: true });
+      for (const tool of agent.tools ?? []) if (!PI_BUILTIN_TOOLS.has(tool))
+        await cp(dirname(this.store.file("tool", tool)), join(snapshot, "tools", tool), { recursive: true });
     }
     const revision = await hashDirectory(snapshot);
     const inputManifest: Record<string, unknown> = {};
@@ -163,10 +170,15 @@ export class Scheduler {
     const systemPrompt = agent.systemPrompt ? await readFile(resolve(agentDir, agent.systemPrompt), "utf8") : `You are ${agent.name ?? agent.id}.`;
     const task = node.prompt ? await readFile(resolve(graphDir, node.prompt), "utf8") : `Execute workflow node ${nodeId}.`;
     const skills = (agent.skills ?? []).map((id) => ({ id, file: join(snapshot, "skills", id, "SKILL.md") }));
+    const activeTools = node.tools ?? agent.tools ?? [];
+    const customTools = activeTools.filter((id) => !PI_BUILTIN_TOOLS.has(id)).map((id) => ({
+      id,
+      manifest: join(snapshot, "tools", id, "tool.json"),
+    }));
     const job: WorkerJob = {
       cwd: join(attemptDir, "workspace"), agentDir: join(this.home, "runtime", "pi"), systemPrompt,
       prompt: `${task}\n\nInputs are in ../input. Write outputs under ../outbox.`,
-      tools: node.tools ?? agent.tools ?? [], skills, model: agent.model, thinkingLevel: agent.thinkingLevel,
+      tools: activeTools, customTools, skills, model: agent.model, thinkingLevel: agent.thinkingLevel,
     };
     const jobFile = join(attemptDir, "job.json");
     await writeFile(jobFile, JSON.stringify(job));
