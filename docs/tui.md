@@ -75,17 +75,17 @@ Status is communicated by symbols and text, not color alone.
 
 Node Details includes status, Agent, model, Attempt, elapsed time, summary, reviewer decision, errors, all Attempts, outputs, and recent activity. Artifact view includes media type, size, hash, and text preview. Execution Evidence provides the append-only timeline and selected event payload, including Tool arguments/results and observable Agent messages.
 
-When execution completes, Buddy automatically opens the Result screen. It shows the frozen original request, terminal Node conclusions, reviewer recommendation and findings, models, artifacts, and any human decision. A Workflow with `approval.required` pauses in `WAITING_APPROVAL`; `a`, `r`, and `c` open confirmation for approve, reject, and request changes.
+When execution reaches an explicit approval Node or completes with `approval.required`, Buddy opens the Result screen. It shows the frozen original request, conclusions, reviewer findings, artifacts, approval history, and the pending decision. `a`, `r`, and `c` open confirmation for approve, reject, and request changes. Approving a Node gate automatically resumes the same frozen Run and returns to the Run Center.
 
 ## Ownership and safety
 
 The process that starts a Run owns its Worker. While that Run is active, `q` does not silently abandon the Worker; the footer explains that Ctrl+C is required to request cancellation. Ctrl+C opens a `y/n` confirmation.
 
-`buddy attach <run-id>` may quit at any time and cannot cancel the Run through its keybindings. It may record an explicit approval decision when the Workflow is waiting, matching `buddy approve|reject|request-changes`.
+`buddy attach <run-id>` may quit while observing and cannot cancel through its keybindings. If it approves a Node gate and thereby resumes execution, that TUI becomes the Worker owner and applies the same safe-quit rule as a newly started Run.
 
 ## Updates
 
-Owned Runs rerender from Scheduler events. Attached Runs poll SQLite every 750ms because their Scheduler may live in another process. Rendering does not write database state; cancellation goes through the CLI/Application action.
+Runs rerender from Scheduler events and poll SQLite every 750ms so execution resumed after an approval is visible from either an owning or attached TUI. Rendering does not write database state; cancellation and approval go through Application actions.
 
 ## Rendering
 

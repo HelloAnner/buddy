@@ -13,7 +13,7 @@ const ui = {
   error: (s: string) => `\x1b[31m${s}\x1b[39m`, warning: (s: string) => `\x1b[33m${s}\x1b[39m`,
   dim: (s: string) => `\x1b[2m${s}\x1b[22m`, bold: (s: string) => `\x1b[1m${s}\x1b[22m`,
 };
-const symbols: Record<string, string> = { PENDING: "○", RUNNING: "◉", SUCCEEDED: "●", FAILED: "×", SKIPPED: "–", CANCELED: "–" };
+const symbols: Record<string, string> = { PENDING: "○", RUNNING: "◉", WAITING_APPROVAL: "!", SUCCEEDED: "●", FAILED: "×", SKIPPED: "–", CANCELED: "–" };
 const activeStatuses = new Set(["PENDING", "RUNNING"]);
 type Screen = "picker" | "inputs" | "run" | "result" | "details" | "logs" | "artifacts" | "help" | "cancel" | "approve";
 
@@ -108,9 +108,11 @@ class BuddyTuiApp implements Component {
     if (this.screen === "result") return this.handleResult(data);
     if (this.screen === "approve") {
       if (data.toLowerCase() === "y" && this.runId && this.approvalDecision) {
-        try { await this.actions.decide(this.runId, this.approvalDecision); this.message = "Decision recorded."; }
-        catch (error) { this.message = error instanceof Error ? error.message : String(error); }
-        this.screen = "result";
+        try {
+          await this.actions.decide(this.runId, this.approvalDecision); this.message = "Decision recorded.";
+          if (activeStatuses.has(this.db.getRun(this.runId)?.status ?? "")) { this.owned = true; this.screen = "run"; }
+          else this.screen = "result";
+        } catch (error) { this.message = error instanceof Error ? error.message : String(error); this.screen = "result"; }
       } else if (data.toLowerCase() === "n" || matchesKey(data, Key.escape)) this.screen = "result";
       return this.request();
     }
@@ -249,7 +251,8 @@ class BuddyTuiApp implements Component {
       }
     }
     const artifacts = this.db.listArtifacts(this.runId!); lines.push("", ui.bold(`Artifacts (${artifacts.length})`), ...artifacts.slice(0, 6).map((artifact) => `  ${artifact.node_id}/${artifact.name}  ${artifact.size} B`));
-    const approval = this.db.getApproval(this.runId!); if (approval) lines.push("", ui.bold("Human Decision"), `  ${approval.decision} by ${approval.actor}`, approval.comment ? `  ${approval.comment}` : "");
+    const gates = this.db.listApprovalGates(this.runId!); if (gates.length) lines.push("", ui.bold("Approval Gates"), ...gates.map((gate) => `  ${paint(gate.status, gate.status)}  ${gate.node_id}  ${gate.title}${gate.actor ? `  by ${gate.actor}` : ""}`));
+    const approval = this.db.getApproval(this.runId!); if (approval) lines.push("", ui.bold("Final Human Decision"), `  ${approval.decision} by ${approval.actor}`, approval.comment ? `  ${approval.comment}` : "");
     if (this.message) lines.push("", ui.warning(this.message));
     lines.push("", run.status === "WAITING_APPROVAL" ? ui.warning("a approve   r reject   c request changes") : "", ui.dim("enter/o artifacts   l evidence log   ? help   q quit")); return lines;
   }
@@ -297,6 +300,6 @@ export async function runTui(db: BuddyDb, store: DefinitionStore, actions: TuiAc
   const app = new BuddyTuiApp(tui, db, store, workflows, actions, stop, options);
   terminal.write("\x1b[?1049h\x1b[2J\x1b[H");
   tui.addChild(app); tui.setFocus(app); tui.start();
-  const poll = options.attachRunId ? setInterval(() => tui.requestRender(), 750) : undefined;
-  try { await closed; } finally { if (poll) clearInterval(poll); stop(); }
+  const poll = setInterval(() => tui.requestRender(), 750);
+  try { await closed; } finally { clearInterval(poll); stop(); }
 }

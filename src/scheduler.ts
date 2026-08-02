@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BuddyDb, type NodeRow } from "./db.ts";
-import { DefinitionStore, type AgentDefinition, type GraphDefinition } from "./definitions.ts";
+import { DefinitionStore, isAgentNode, isApprovalNode, type AgentDefinition, type GraphDefinition } from "./definitions.ts";
 import type { Submission, WorkerJob } from "./worker.ts";
 import { SkillStore } from "./skills.ts";
 
@@ -39,6 +39,7 @@ export class Scheduler {
     const agents = new Map<string, AgentDefinition>();
     const skills = new SkillStore(this.home);
     for (const node of Object.values(graph.nodes)) {
+      if (!isAgentNode(node)) continue;
       if (!agents.has(node.agent)) agents.set(node.agent, await this.store.load("agent", node.agent));
       const agent = agents.get(node.agent)!;
       if (node.agentVersion && node.agentVersion !== agent.version) throw new Error(`Agent ${agent.id} version ${agent.version} does not match required ${node.agentVersion}`);
@@ -94,7 +95,7 @@ export class Scheduler {
     this.db.db.transaction(() => {
       this.db.db.query("insert into runs values(?,?,?,?,?,?,?,?,?)").run(runId, graph.id, graph.version, revision, "PENDING", now, null, null, null);
       const insert = this.db.db.query("insert into nodes(run_id,node_id,agent_id,status,attempt,model) values(?,?,?,?,0,?)");
-      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, node.agent, "PENDING", agents.get(node.agent)?.model ?? "default");
+      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, isAgentNode(node) ? node.agent : "human", "PENDING", isAgentNode(node) ? agents.get(node.agent)?.model ?? "default" : "human");
     })();
     this.notify("run.created", runId, undefined, { graphId });
     return runId;
@@ -111,7 +112,9 @@ export class Scheduler {
     try {
       const completed = new Set<string>();
       while (completed.size < Object.keys(graph.nodes).length) {
-        if (this.db.getRun(runId)?.status === "CANCELED") throw new Error("Run canceled");
+        const status = this.db.getRun(runId)?.status;
+        if (status === "CANCELED") throw new Error("Run canceled");
+        if (status === "WAITING_APPROVAL") return;
         const rows = this.db.listNodes(runId);
         const failed = rows.find((row) => row.status === "FAILED");
         if (failed) throw new Error(`Node failed: ${failed.node_id}: ${failed.error}`);
@@ -124,6 +127,7 @@ export class Scheduler {
         const results = await Promise.allSettled(ready.map(([id]) => this.executeNode(runId, graph, id)));
         const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
         if (rejected) throw rejected.reason;
+        if (this.db.getRun(runId)?.status === "WAITING_APPROVAL") return;
       }
       if (graph.deliverables?.length) {
         for (const reference of graph.deliverables) {
@@ -133,7 +137,7 @@ export class Scheduler {
         }
       } else {
         const dependedOn = new Set(Object.values(graph.nodes).flatMap((node) => node.dependsOn ?? []));
-        for (const id of Object.keys(graph.nodes).filter((id) => !dependedOn.has(id))) {
+        for (const id of Object.keys(graph.nodes).filter((id) => !dependedOn.has(id) && isAgentNode(graph.nodes[id]))) {
           const row = this.db.listNodes(runId).find((item) => item.node_id === id)!;
           await cp(join(this.home, "runtime", "runs", runId, "nodes", id, "attempts", String(row.attempt), "outputs"), join(this.home, "runtime", "runs", runId, "deliverables", id), { recursive: true });
         }
@@ -160,6 +164,13 @@ export class Scheduler {
 
   private async executeNode(runId: string, graph: GraphDefinition, nodeId: string): Promise<void> {
     const node = graph.nodes[nodeId];
+    if (isApprovalNode(node)) {
+      const title = node.title ?? `Approve ${nodeId}`;
+      this.db.waitForApproval(runId, nodeId, title);
+      this.notify("run.waiting_approval", runId, nodeId, { gate: nodeId, title });
+      return;
+    }
+    if (!isAgentNode(node)) throw new Error(`Node ${nodeId} has no Agent`);
     const agent = JSON.parse(await readFile(join(this.home, "runtime", "runs", runId, "snapshot", "agents", node.agent, "agent.json"), "utf8")) as AgentDefinition;
     const maxAttempts = (node.retry?.maxAttempts ?? 1) + this.db.listAttempts(runId, nodeId).filter((attempt) => attempt.error === "Interrupted before resume").length;
     const previous = this.db.listNodes(runId).find((row) => row.node_id === nodeId)!;
@@ -170,6 +181,7 @@ export class Scheduler {
       await cp(join(this.home, "runtime", "runs", runId, "inputs"), join(attemptDir, "input", "run"), { recursive: true });
       await cp(join(this.home, "runtime", "runs", runId, "inputs.json"), join(attemptDir, "input", "run.json"));
       for (const dependency of node.dependsOn ?? []) {
+        if (!isAgentNode(graph.nodes[dependency])) continue;
         const row = this.db.listNodes(runId).find((item) => item.node_id === dependency)!;
         await cp(join(this.home, "runtime", "runs", runId, "nodes", dependency, "attempts", String(row.attempt), "outputs"), join(attemptDir, "input", dependency), { recursive: true });
       }
@@ -206,6 +218,7 @@ export class Scheduler {
 
   private async spawnWorker(runId: string, nodeId: string, attemptDir: string, graph: GraphDefinition, agent: AgentDefinition): Promise<{ ok: boolean; submission?: Submission }> {
     const node = graph.nodes[nodeId];
+    if (!isAgentNode(node)) throw new Error(`Node ${nodeId} has no Agent`);
     const snapshot = join(this.home, "runtime", "runs", runId, "snapshot");
     const graphDir = join(snapshot, "graph");
     const agentDir = join(snapshot, "agents", agent.id);

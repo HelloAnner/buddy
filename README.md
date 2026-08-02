@@ -40,7 +40,7 @@ Natural language may eventually help select or trigger an existing Graph, but it
 | **Artifact-first handoff** | Nodes communicate through immutable files and structured manifests, not private conversations. |
 | **Isolated attempts** | Every attempt receives frozen inputs and its own workspace, outbox, outputs, logs, and session. |
 | **Local-first state** | Definitions live on disk; runtime state lives in SQLite; both remain inspectable. |
-| **Human approval** | Agent review is a recommendation; configured Runs pause until an audited human decision. |
+| **Human approval** | Explicit Gate Nodes can pause between Agent stages; optional final approval remains audited and durable. |
 | **One core, two clients** | Humans use the full-screen TUI; scripts and coding agents use commands and JSON. |
 
 ## How it works
@@ -163,7 +163,6 @@ Buddy definitions are plain JSON validated against generated JSON Schemas.
   "inputs": {
     "task": { "type": "string", "required": true }
   },
-  "approval": { "required": true },
   "nodes": {
     "develop": {
       "agent": "developer",
@@ -173,6 +172,11 @@ Buddy definitions are plain JSON validated against generated JSON Schemas.
       "agent": "reviewer",
       "prompt": "./prompts/review.md",
       "dependsOn": ["develop"]
+    },
+    "approve-review": {
+      "type": "approval",
+      "title": "Confirm the report before implementation",
+      "dependsOn": ["review"]
     }
   }
 }

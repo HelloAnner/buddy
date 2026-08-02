@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 export type RunStatus = "PENDING" | "RUNNING" | "WAITING_APPROVAL" | "SUCCEEDED" | "REJECTED" | "CHANGES_REQUESTED" | "FAILED" | "CANCELED";
-export type NodeStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "SKIPPED" | "CANCELED";
+export type NodeStatus = "PENDING" | "RUNNING" | "WAITING_APPROVAL" | "SUCCEEDED" | "FAILED" | "SKIPPED" | "CANCELED";
 
 export interface RunRow {
   id: string;
@@ -30,7 +30,9 @@ export interface NodeRow {
   model: string | null;
   decision: string | null;
 }
-export interface ApprovalRow { run_id: string; decision: "APPROVED" | "REJECTED" | "CHANGES_REQUESTED"; actor: string; comment: string | null; created_at: string }
+export type ApprovalDecision = "APPROVED" | "REJECTED" | "CHANGES_REQUESTED";
+export interface ApprovalRow { run_id: string; decision: ApprovalDecision; actor: string; comment: string | null; created_at: string }
+export interface ApprovalGateRow { run_id: string; node_id: string; title: string; status: "WAITING_APPROVAL" | ApprovalDecision; actor: string | null; comment: string | null; created_at: string; decided_at: string | null }
 export interface AttemptRow { run_id: string; node_id: string; number: number; status: string; started_at: string; finished_at: string | null; error: string | null }
 export interface ArtifactRow { id: string; run_id: string; node_id: string; attempt: number; name: string; path: string; media_type: string | null; size: number; sha256: string; created_at: string }
 export interface EventRow { sequence: number; run_id: string; type: string; node_id: string | null; data: string; created_at: string }
@@ -71,6 +73,11 @@ export class BuddyDb {
         run_id text primary key references runs(id) on delete cascade, decision text not null,
         actor text not null, comment text, created_at text not null
       );
+      create table if not exists approval_gates (
+        run_id text not null references runs(id) on delete cascade, node_id text not null, title text not null,
+        status text not null, actor text, comment text, created_at text not null, decided_at text,
+        primary key (run_id, node_id)
+      );
     `);
     const nodeColumns = new Set(db.query<{ name: string }, []>("pragma table_info(nodes)").all().map((column) => column.name));
     if (!nodeColumns.has("summary")) db.exec("alter table nodes add column summary text");
@@ -102,6 +109,39 @@ export class BuddyDb {
   listEventsAfter(id: string, sequence: number) { return this.db.query<EventRow, [string, number]>("select * from events where run_id=? and sequence>? order by sequence").all(id, sequence); }
   getArtifact(id: string) { return this.db.query<ArtifactRow, [string]>("select * from artifacts where id=?").get(id); }
   getApproval(id: string) { return this.db.query<ApprovalRow, [string]>("select * from approvals where run_id=?").get(id); }
+  listApprovalGates(id: string) { return this.db.query<ApprovalGateRow, [string]>("select * from approval_gates where run_id=? order by rowid").all(id); }
+  pendingApprovalGates(id: string) { return this.db.query<ApprovalGateRow, [string]>("select * from approval_gates where run_id=? and status='WAITING_APPROVAL' order by rowid").all(id); }
+  waitForApproval(id: string, nodeId: string, title: string) {
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      this.db.query("insert or ignore into approval_gates values(?,?,?,?,?,?,?,?)").run(id, nodeId, title, "WAITING_APPROVAL", null, null, now, null);
+      this.db.query("update nodes set status='WAITING_APPROVAL',activity=? where run_id=? and node_id=?").run(title, id, nodeId);
+      this.db.query("update runs set status='WAITING_APPROVAL' where id=?").run(id);
+      this.event(id, "gate.waiting_approval", nodeId, { title });
+    })();
+  }
+  decideGate(id: string, decision: ApprovalDecision, actor: string, comment?: string, nodeId?: string) {
+    const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
+    if (run.status !== "WAITING_APPROVAL") throw new Error(`Run is not waiting for approval: ${run.status}`);
+    const pending = this.pendingApprovalGates(id);
+    const gate = nodeId ? pending.find((item) => item.node_id === nodeId) : pending.length === 1 ? pending[0] : undefined;
+    if (!gate) throw new Error(nodeId ? `Gate is not waiting for approval: ${nodeId}` : `Specify --gate; waiting gates: ${pending.map((item) => item.node_id).join(", ") || "none"}`);
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      this.db.query("update approval_gates set status=?,actor=?,comment=?,decided_at=? where run_id=? and node_id=? and status='WAITING_APPROVAL'").run(decision, actor, comment ?? null, now, id, gate.node_id);
+      if (decision === "APPROVED") {
+        this.db.query("update nodes set status='SUCCEEDED',finished_at=?,activity='Approved',summary=? where run_id=? and node_id=?").run(now, comment ?? "Human approval granted", id, gate.node_id);
+        const remaining = this.pendingApprovalGates(id).length;
+        this.db.query("update runs set status=?,finished_at=null where id=?").run(remaining ? "WAITING_APPROVAL" : "PENDING", id);
+      } else {
+        this.db.query("update nodes set status='CANCELED',finished_at=?,summary=? where run_id=? and node_id=?").run(now, comment ?? decision.replaceAll("_", " "), id, gate.node_id);
+        this.db.query("update nodes set status='CANCELED',finished_at=? where run_id=? and status='PENDING'").run(now, id);
+        this.db.query("update runs set status=?,finished_at=? where id=?").run(decision, now, id);
+      }
+      this.event(id, `gate.${decision.toLowerCase()}`, gate.node_id, { actor, comment, title: gate.title });
+    })();
+    return gate;
+  }
   cancel(id: string) {
     const now = new Date().toISOString();
     this.db.transaction(() => {
@@ -123,7 +163,7 @@ export class BuddyDb {
       this.event(id, "run.resumed");
     })();
   }
-  decide(id: string, decision: ApprovalRow["decision"], actor: string, comment?: string) {
+  decide(id: string, decision: ApprovalDecision, actor: string, comment?: string) {
     const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
     if (run.status !== "WAITING_APPROVAL") throw new Error(`Run is not waiting for approval: ${run.status}`);
     const now = new Date().toISOString();

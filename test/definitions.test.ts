@@ -17,6 +17,15 @@ describe("definitions", () => {
     expect(() => validateDag({ id: "demo", version: "1", nodes: { "../../escape": { agent: "worker" } } })).toThrow("Unsafe node ID");
     expect(() => validateDag({ id: "demo", version: "1", nodes: { work: { agent: "worker", outputs: { report: {} } } }, deliverables: ["work/missing"] })).toThrow("undeclared output");
     expect(() => validateDag({ id: "demo", version: "1", inputs: { mode: { type: "enum" } }, nodes: { work: { agent: "worker" } } })).toThrow("requires values");
+    expect(() => validateDag({ id: "demo", version: "1", nodes: { work: {} } })).toThrow("requires an agent");
+    expect(() => validateDag({ id: "demo", version: "1", nodes: { approve: { type: "approval", agent: "worker" } } })).toThrow("cannot execute an Agent");
+  });
+
+  test("accepts explicit approval nodes without installed Agents", async () => {
+    const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root); const source = join(root, "source"); await mkdir(source);
+    await writeFile(join(source, "graph.json"), JSON.stringify({ id: "gated", version: "1", nodes: { approve: { type: "approval", title: "Approve report" } } }));
+    const store = new DefinitionStore(join(root, "home"));
+    expect(await store.install("graph", join(source, "graph.json"))).toBe("gated");
   });
 
   test("rejects a workflow whose installed resources are missing", async () => {

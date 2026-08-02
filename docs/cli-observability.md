@@ -78,9 +78,11 @@ Resume uses the frozen Run Snapshot and inputs. An Attempt left `RUNNING` by int
 ## Human Decision
 
 ```bash
-buddy approve <run-id> --comment "Evidence reviewed"
-buddy reject <run-id> --comment "Security defect remains"
-buddy request-changes <run-id> --comment "Add expired-token tests"
+buddy approve <run-id> --gate approve-analysis --comment "Root cause confirmed" --json
+buddy reject <run-id> --gate approve-analysis --comment "Evidence is insufficient"
+buddy request-changes <run-id> --gate approve-pr --comment "Add regression coverage"
 ```
 
-A decision is accepted only while the Run is `WAITING_APPROVAL`. Buddy records decision, local actor, comment, timestamp, and an append-only audit event.
+A Graph may contain multiple explicit approval Nodes. If exactly one Gate is waiting, `--gate` may be omitted. Approval records the gate, local actor, comment, timestamp, and an append-only audit event, then automatically continues execution from the frozen Snapshot. Rejection or requested changes terminates the Run.
+
+The existing Graph-level `approval` property remains available as a final approval after every Node has completed.

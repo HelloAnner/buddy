@@ -477,7 +477,7 @@ SKIPPED
 CANCELED
 ```
 
-Run 级审批门使用：
+显式审批 Node 和 Run 级最终审批门使用：
 
 ```text
 WAITING_APPROVAL
@@ -486,7 +486,7 @@ REJECTED
 CHANGES_REQUESTED
 ```
 
-Agent Review 只是结构化建议；配置 `approval.required` 的 Run 在 DAG 执行完成后进入 `WAITING_APPROVAL`，只有持久化的人类决定才能进入最终业务状态。
+`type: "approval"` Node 可以位于 Agent 阶段之间。其依赖完成后，Run 持久化 Gate ID、标题、Actor、时间、Comment 和决定并进入 `WAITING_APPROVAL`；批准后从冻结 Snapshot 继续 DAG，拒绝或要求修改则进入终态。一个 Run 可以顺序经过多个 Gate。Agent Review 只是结构化建议，不能替代人工 Gate。配置 `approval.required` 时，DAG 全部完成后仍可追加一次 Run 级最终审批。
 
 ## 8. 第一版范围
 
@@ -513,7 +513,7 @@ Agent Review 只是结构化建议；配置 `approval.required` 的 Run 在 DAG 
 - 单 Run TUI Center
 - DAG、节点详情和实时状态展示
 - Attention、执行证据、自动结论和产物视图
-- 持久化人工审批门及 CLI/TUI 决策
+- 可位于 Agent 阶段之间的持久化人工审批 Node、可选最终审批及 CLI/TUI 决策
 - Workflow 与 Agent 的命令式管理
 
 暂不实现：

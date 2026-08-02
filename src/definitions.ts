@@ -22,7 +22,9 @@ const OutputSchema = Type.Object({
   maxBytes: Type.Optional(Type.Integer({ minimum: 1 })),
 });
 const NodeSchema = Type.Object({
-  agent: Identifier,
+  type: Type.Optional(Type.Literal("approval")),
+  title: Type.Optional(Type.String()),
+  agent: Type.Optional(Identifier),
   agentVersion: Type.Optional(Type.String({ pattern: "^[0-9A-Za-z][0-9A-Za-z._-]*$" })),
   prompt: Type.Optional(Type.String({ pattern: "^\\./" })),
   dependsOn: Type.Optional(Type.Array(Identifier, { uniqueItems: true })),
@@ -69,6 +71,10 @@ export const ToolSchema = Type.Object({
 });
 
 export type GraphDefinition = Static<typeof GraphSchema>;
+export type GraphNode = GraphDefinition["nodes"][string];
+export type AgentNode = GraphNode & { agent: string; type?: undefined };
+export function isApprovalNode(node: GraphNode): node is GraphNode & { type: "approval" } { return node.type === "approval"; }
+export function isAgentNode(node: GraphNode): node is AgentNode { return node.type !== "approval" && typeof node.agent === "string"; }
 export type AgentDefinition = Static<typeof AgentSchema>;
 export type ToolManifest = Static<typeof ToolSchema>;
 export type DefinitionKind = "graph" | "agent" | "tool";
@@ -97,6 +103,14 @@ export async function readDefinition<T extends DefinitionKind>(kind: T, file: st
 export function validateDag(graph: GraphDefinition): void {
   const safeId = /^[a-z][a-z0-9_-]*$/; const nodes = Object.keys(graph.nodes);
   for (const id of nodes) if (!safeId.test(id)) throw new Error(`Unsafe node ID: ${id}`);
+  for (const [id, node] of Object.entries(graph.nodes)) {
+    if (isApprovalNode(node)) {
+      if (node.agent || node.prompt || node.tools || node.outputs || node.requireDecision || node.retry || node.timeoutSeconds) throw new Error(`Approval node ${id} cannot execute an Agent`);
+    } else {
+      if (!node.agent) throw new Error(`Agent node ${id} requires an agent`);
+      if (node.title) throw new Error(`Agent node ${id} cannot have an approval title`);
+    }
+  }
   for (const name of Object.keys(graph.inputs ?? {})) if (!safeId.test(name)) throw new Error(`Unsafe input ID: ${name}`);
   for (const [nodeId, node] of Object.entries(graph.nodes)) for (const name of Object.keys(node.outputs ?? {})) if (!safeId.test(name)) throw new Error(`Unsafe output ID: ${nodeId}/${name}`);
   for (const [name, input] of Object.entries(graph.inputs ?? {})) {
@@ -154,6 +168,8 @@ export class DefinitionStore {
   async diagnoseGraph(graph: GraphDefinition): Promise<GraphDiagnostic[]> {
     const diagnostics: GraphDiagnostic[] = [];
     for (const [nodeId, node] of Object.entries(graph.nodes)) {
+      if (isApprovalNode(node)) { diagnostics.push({ level: "ok", resource: `node:${nodeId}`, message: "Human approval gate" }); continue; }
+      if (!isAgentNode(node)) continue;
       let agent: AgentDefinition;
       try { agent = await this.load("agent", node.agent); diagnostics.push({ level: "ok", resource: `node:${nodeId}`, message: `Agent ${node.agent} is installed` }); }
       catch { diagnostics.push({ level: "error", resource: `node:${nodeId}`, message: `Missing Agent: ${node.agent}` }); continue; }

@@ -29,9 +29,9 @@
 - Original Run inputs, automatic final conclusions, reviewer recommendation/findings, and output summary.
 - Node model, Attempt/activity/output details, full Tool arguments/results, Run evidence log, Artifact list, and text preview.
 - Structured `graph_submit` decision and evidence-backed findings.
-- Durable Workflow approval gate with `WAITING_APPROVAL`, approve/reject/request-changes TUI and CLI actions, actor, time, comment, and audit event.
+- Durable explicit approval Nodes and optional final Workflow approval with `WAITING_APPROVAL`, multiple sequential gates, automatic continuation, approve/reject/request-changes TUI and CLI actions, actor, time, comment, gate ID, and audit events.
 - Safe owner cancellation confirmation and attach/quit behavior.
-- Event-driven owner updates and low-frequency polling for attached Runs.
+- Event-driven updates plus low-frequency polling for approval-resumed and attached Runs.
 - Keyboard help and ANSI-width-safe responsive rendering.
 - Command/NDJSON Run execution; Workflow/status Run discovery; comprehensive inspection and final results.
 - Separate followable lifecycle logs and filtered NDJSON evidence with Node filters, Tool calls/results, Agent text, submissions, retries, and errors.

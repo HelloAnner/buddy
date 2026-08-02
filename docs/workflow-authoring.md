@@ -56,11 +56,22 @@ Install referenced Skills, Tools, and Agents before Workflow creation. `create` 
       "dependsOn": ["develop"],
       "outputs": { "review": { "required": true, "mediaType": "text/markdown" } },
       "requireDecision": true
+    },
+    "approve-review": {
+      "type": "approval",
+      "title": "Confirm the review before publishing",
+      "dependsOn": ["review"]
     }
   },
   "deliverables": ["develop/solution", "review/review"],
   "approval": { "required": true, "title": "Approve reviewed solution" }
 }
+```
+
+For independent investigation followed by adjudication, give both investigators the same dependency and make the reviewer depend on both. The Scheduler runs the investigators in parallel and copies both immutable output directories into the review Attempt.
+
+```text
+intake → [runtime-analysis, code-analysis] → report-review → approval → fix
 ```
 
 ## Safety and semantic checks
@@ -77,6 +88,9 @@ Install referenced Skills, Tools, and Agents before Workflow creation. `create` 
 - Doctor resolves models and provider credentials in addition to Agents, Skills, Tools, and permissions.
 - Deliverables must reference declared Node outputs.
 - Required outputs, output size/media type, undeclared outputs, and required reviewer decisions are checked before Node success.
+- `{ "type": "approval" }` creates a durable human gate without an Agent. It may define only `title` and `dependsOn`.
+- A Run pauses at every ready approval Node. Approval records actor, comment, time, and gate ID; approval continues execution, while rejection or requested changes terminates the Run.
+- Downstream Nodes that need both a report and its approval should depend on both the producing Agent Node and the approval Node.
 
 ## Validation commands
 
@@ -116,7 +130,7 @@ A fixture validates every Node's expected submission contract without model cost
 buddy workflow test develop-and-review --fixture ./fixture.json
 ```
 
-Fixture testing checks Node coverage, required outputs, and required decisions. It is a contract test, not a model-quality test.
+Fixture testing checks Agent Node coverage, required outputs, and required decisions. Approval Nodes need no fixture because their decisions are durable runtime actions. It is a contract test, not a model-quality test.
 
 ## Update history and rollback
 
