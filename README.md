@@ -74,6 +74,8 @@ Each Node runs a reusable Agent through Buddy's embedded Pi SDK; users do not ne
 
 ## Quick start
 
+For repository-owned definitions, run `buddy init --project`. Buddy reads the nearest project `.buddy` first and falls back to global definitions; runtime state and credentials always stay in `BUDDY_HOME`/`~/.buddy`. Inspect this with `buddy context --json`. See [Project scope](docs/project-scope.md).
+
 ### Requirements
 
 - [Bun](https://bun.sh/) 1.x

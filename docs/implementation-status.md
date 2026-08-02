@@ -2,7 +2,8 @@
 
 ## Implemented
 
-- Global `~/.buddy` home and `BUDDY_HOME` override.
+- Project scope discovery with project-first/global-fallback definitions; global `~/.buddy` home and `BUDDY_HOME` override remain the exclusive runtime/auth location.
+- Scoped authoring (`--global` for explicit global writes), source-aware JSON output, and frozen Snapshot provenance manifests.
 - `make install` global installation under `~/.local`.
 - JSON Schema generation for Graph, Agent, and Tool definitions.
 - CLI help for humans and coding agents, including machine-readable JSON.

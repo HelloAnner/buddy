@@ -1,7 +1,9 @@
-import { cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { cp, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { assertCanonicalContained, assertResourceId, assertRevisionId, assertSafePackage, assertSafeWritePath } from "./path-safety.ts";
+import { SkillStore } from "./skills.ts";
 
 const Identifier = Type.String({ pattern: "^[a-z][a-z0-9_-]*$" });
 const InputSchema = Type.Object({
@@ -58,8 +60,8 @@ export const AgentSchema = Type.Object({
     Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"),
     Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max"),
   ])),
-  tools: Type.Optional(Type.Array(Type.String())),
-  skills: Type.Optional(Type.Array(Type.String())),
+  tools: Type.Optional(Type.Array(Identifier, { uniqueItems: true })),
+  skills: Type.Optional(Type.Array(Identifier, { uniqueItems: true })),
 });
 export const ToolSchema = Type.Object({
   id: Type.String({ pattern: "^[a-z][a-z0-9_]*$" }),
@@ -96,6 +98,8 @@ export async function readDefinition<T extends DefinitionKind>(kind: T, file: st
     const target = resolve(base, relative);
     if (!target.startsWith(`${base}/`)) throw new Error(`Path escapes definition package: ${relative}`);
     if (!await Bun.file(target).exists()) throw new Error(`Referenced file does not exist: ${relative}`);
+    const info = await lstat(target);
+    if (info.isSymbolicLink() || !info.isFile()) throw new Error(`Referenced path must be a regular file: ${relative}`);
   }
   return value as never;
 }
@@ -147,43 +151,89 @@ export function validateDag(graph: GraphDefinition): void {
   }
 }
 
-export interface GraphDiagnostic { level: "ok" | "error"; resource: string; message: string }
+export type DefinitionScope = "project" | "global";
+export interface GraphDiagnostic { level: "ok" | "error"; resource: string; message: string; scope?: DefinitionScope; kind?: DefinitionKind | "skill"; id?: string; path?: string; reason?: string }
+export interface ResolvedDefinition<T = GraphDefinition | AgentDefinition | ToolManifest> {
+  kind: DefinitionKind; id: string; scope: DefinitionScope; packageRoot: string; file: string; definition: T; shadowsGlobal: boolean;
+}
 
 export class DefinitionStore {
-  constructor(readonly home: string) {}
-  private root(kind: DefinitionKind) { return join(this.home, "definitions", `${kind}s`); }
-  file(kind: DefinitionKind, id: string) { return join(this.root(kind), id, `${kind}.json`); }
+  readonly writeHome: string;
+  constructor(readonly home: string, readonly projectHome?: string | null, writeHome?: string) {
+    this.writeHome = writeHome ?? projectHome ?? home;
+  }
+  private root(kind: DefinitionKind, home = this.writeHome) { return join(home, "definitions", `${kind}s`); }
+  file(kind: DefinitionKind, id: string) { assertResourceId(id, `${kind} ID`); return join(this.root(kind), id, `${kind}.json`); }
+  private candidate(kind: DefinitionKind, id: string, home: string) { assertResourceId(id, `${kind} ID`); return join(home, "definitions", `${kind}s`, id, `${kind}.json`); }
+  private async assertWritable(kind: DefinitionKind, target = this.root(kind)) { await assertSafeWritePath(this.writeHome, target); }
 
-  async list(kind: DefinitionKind): Promise<string[]> {
-    await mkdir(this.root(kind), { recursive: true });
-    const entries = await readdir(this.root(kind), { withFileTypes: true });
-    return entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name).sort();
+  async listResolved(kind: DefinitionKind): Promise<ResolvedDefinition[]> {
+    const ids = new Set<string>();
+    for (const home of [this.projectHome, this.home]) {
+      if (!home) continue;
+      try { for (const entry of await readdir(this.root(kind, home), { withFileTypes: true })) if (entry.isDirectory() && !entry.name.startsWith(".")) ids.add(entry.name); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return Promise.all([...ids].sort().map((id) => this.resolve(kind, id)));
+  }
+  async list(kind: DefinitionKind): Promise<string[]> { return (await this.listResolved(kind)).map((item) => item.id); }
+
+  resolve(kind: "graph", id: string): Promise<ResolvedDefinition<GraphDefinition>>;
+  resolve(kind: "agent", id: string): Promise<ResolvedDefinition<AgentDefinition>>;
+  resolve(kind: "tool", id: string): Promise<ResolvedDefinition<ToolManifest>>;
+  resolve(kind: DefinitionKind, id: string): Promise<ResolvedDefinition>;
+  async resolve(kind: DefinitionKind, id: string): Promise<ResolvedDefinition<any>> {
+    assertResourceId(id, `${kind} ID`);
+    const projectFile = this.projectHome ? this.candidate(kind, id, this.projectHome) : undefined;
+    const projectPackage = this.projectHome ? dirname(projectFile!) : undefined;
+    let scope: DefinitionScope = "global", file = this.candidate(kind, id, this.home);
+    if (projectPackage) {
+      try { if ((await readdir(projectPackage)).length >= 0) { scope = "project"; file = projectFile!; } } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    const packageRoot = dirname(file);
+    const definitionsHome = scope === "project" ? this.projectHome! : this.home;
+    const definitionsRoot = join(definitionsHome, "definitions", `${kind}s`);
+    if (scope === "project") await assertSafeWritePath(definitionsHome, packageRoot);
+    await assertCanonicalContained(definitionsRoot, packageRoot);
+    await assertSafePackage(packageRoot);
+    const definition = await readDefinition(kind as never, file) as GraphDefinition | AgentDefinition | ToolManifest;
+    if (definition.id !== id) throw new Error(`${file}: package ID ${id} does not match definition ID ${definition.id}`);
+    return { kind, id, scope, packageRoot, file, definition, shadowsGlobal: scope === "project" && await Bun.file(this.candidate(kind, id, this.home)).exists() };
   }
 
   load(kind: "graph", id: string): Promise<GraphDefinition>;
   load(kind: "agent", id: string): Promise<AgentDefinition>;
   load(kind: "tool", id: string): Promise<ToolManifest>;
-  load(kind: DefinitionKind, id: string) { return readDefinition(kind as never, this.file(kind, id)); }
+  load(kind: DefinitionKind, id: string): Promise<GraphDefinition | AgentDefinition | ToolManifest>;
+  async load(kind: DefinitionKind, id: string) { return (await this.resolve(kind, id)).definition; }
 
   async diagnoseGraph(graph: GraphDefinition): Promise<GraphDiagnostic[]> {
     const diagnostics: GraphDiagnostic[] = [];
+    const skills = new SkillStore(this.home, this.projectHome);
+    const failure = async (kind: DefinitionKind | "skill", id: string, resource: string, error: unknown): Promise<GraphDiagnostic> => {
+      const reason = error instanceof Error ? error.message : String(error);
+      const projectPath = this.projectHome ? join(this.projectHome, "definitions", `${kind}s`, id) : undefined;
+      let scope: DefinitionScope | undefined;
+      if (projectPath) try { await lstat(projectPath); scope = "project"; } catch {}
+      const label = kind === "skill" ? "Skill" : kind[0]!.toUpperCase() + kind.slice(1);
+      return { level: "error", resource, message: `Missing ${label} or invalid override: ${id} (${reason})${scope ? ` [${scope}]` : ""}`, scope, kind, id, path: scope ? projectPath : undefined, reason };
+    };
     for (const [nodeId, node] of Object.entries(graph.nodes)) {
       if (isApprovalNode(node)) { diagnostics.push({ level: "ok", resource: `node:${nodeId}`, message: "Human approval gate" }); continue; }
       if (!isAgentNode(node)) continue;
       let agent: AgentDefinition;
-      try { agent = await this.load("agent", node.agent); diagnostics.push({ level: "ok", resource: `node:${nodeId}`, message: `Agent ${node.agent} is installed` }); }
-      catch { diagnostics.push({ level: "error", resource: `node:${nodeId}`, message: `Missing Agent: ${node.agent}` }); continue; }
+      try { const resolved = await this.resolve("agent", node.agent); agent = resolved.definition; diagnostics.push({ level: "ok", resource: `node:${nodeId}`, message: `Agent ${node.agent} is installed [${resolved.scope}]`, scope: resolved.scope, kind: "agent", id: node.agent, path: resolved.file }); }
+      catch (error) { diagnostics.push(await failure("agent", node.agent, `node:${nodeId}`, error)); continue; }
       if (node.agentVersion && node.agentVersion !== agent.version) diagnostics.push({ level: "error", resource: `node:${nodeId}`, message: `Agent ${agent.id} version ${agent.version} does not match required ${node.agentVersion}` });
       const allowed = new Set(agent.tools ?? []);
       for (const tool of node.tools ?? []) if (!allowed.has(tool)) diagnostics.push({ level: "error", resource: `node:${nodeId}`, message: `Tool ${tool} is not allowed by Agent ${agent.id}` });
       for (const tool of agent.tools ?? []) {
         if (["read", "write", "edit", "bash", "grep", "find", "ls", "graph_submit"].includes(tool)) continue;
-        try { await this.load("tool", tool); diagnostics.push({ level: "ok", resource: `agent:${agent.id}`, message: `Tool ${tool} is installed` }); }
-        catch { diagnostics.push({ level: "error", resource: `agent:${agent.id}`, message: `Missing Tool: ${tool}` }); }
+        try { const resolved = await this.resolve("tool", tool); diagnostics.push({ level: "ok", resource: `agent:${agent.id}`, message: `Tool ${tool} is installed [${resolved.scope}]`, scope: resolved.scope, kind: "tool", id: tool, path: resolved.file }); }
+        catch (error) { diagnostics.push(await failure("tool", tool, `agent:${agent.id}`, error)); }
       }
       for (const skill of agent.skills ?? []) {
-        if (await Bun.file(join(this.home, "definitions", "skills", skill, "SKILL.md")).exists()) diagnostics.push({ level: "ok", resource: `agent:${agent.id}`, message: `Skill ${skill} is installed` });
-        else diagnostics.push({ level: "error", resource: `agent:${agent.id}`, message: `Missing Skill: ${skill}` });
+        try { const resolved = await skills.resolve(skill); diagnostics.push({ level: "ok", resource: `agent:${agent.id}`, message: `Skill ${skill} is installed [${resolved.scope}]`, scope: resolved.scope, kind: "skill", id: skill, path: resolved.file }); }
+        catch (error) { diagnostics.push(await failure("skill", skill, `agent:${agent.id}`, error)); }
       }
     }
     return diagnostics;
@@ -192,13 +242,18 @@ export class DefinitionStore {
   async install(kind: DefinitionKind, source: string, overwrite = false): Promise<string> {
     const sourceFile = resolve(source);
     const definition = await readDefinition(kind as never, sourceFile) as GraphDefinition | AgentDefinition | ToolManifest;
+    assertResourceId(definition.id, `${kind} ID`);
+    await assertSafePackage(dirname(sourceFile));
+    await this.assertWritable(kind);
     if (kind === "graph") {
       const errors = (await this.diagnoseGraph(definition as GraphDefinition)).filter((item) => item.level === "error");
       if (errors.length) throw new Error(`Workflow dependencies are invalid:\n${errors.map((item) => `- ${item.resource}: ${item.message}`).join("\n")}`);
     }
     const target = join(this.root(kind), definition.id);
+    await this.assertWritable(kind, target);
     const staging = `${target}.tmp-${crypto.randomUUID()}`;
     if (!overwrite && await Bun.file(this.file(kind, definition.id)).exists()) throw new Error(`${kind} already exists: ${definition.id}`);
+    if (overwrite && !await Bun.file(this.file(kind, definition.id)).exists()) throw new Error(`${kind} does not exist in the writable scope: ${definition.id}`);
     await mkdir(staging, { recursive: true });
     if (kind === "tool") await cp(dirname(sourceFile), staging, { recursive: true });
     else await cp(sourceFile, join(staging, `${kind}.json`));
@@ -216,7 +271,7 @@ export class DefinitionStore {
     }
     await mkdir(this.root(kind), { recursive: true });
     if (overwrite && await Bun.file(this.file(kind, definition.id)).exists()) {
-      const current = await this.load(kind as never, definition.id) as { version: string };
+      const current = await readDefinition(kind as never, this.file(kind, definition.id)) as { version: string };
       const archive = join(this.root(kind), ".history", definition.id, `${current.version}-${new Date().toISOString().replaceAll(":", "-")}`);
       await mkdir(dirname(archive), { recursive: true }); await cp(target, archive, { recursive: true });
       await rm(target, { recursive: true, force: true });
@@ -226,21 +281,24 @@ export class DefinitionStore {
   }
 
   async history(kind: DefinitionKind, id: string): Promise<string[]> {
-    const directory = join(this.root(kind), ".history", id); await mkdir(directory, { recursive: true });
+    assertResourceId(id, `${kind} ID`); const directory = join(this.root(kind), ".history", id); await this.assertWritable(kind, directory); await mkdir(directory, { recursive: true });
     return (await readdir(directory, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort().reverse();
   }
   async rollback(kind: DefinitionKind, id: string, revision: string): Promise<void> {
+    assertResourceId(id, `${kind} ID`); assertRevisionId(revision); await this.assertWritable(kind);
     const file = join(this.root(kind), ".history", id, revision, `${kind}.json`);
     if (!await Bun.file(file).exists()) throw new Error(`Unknown ${kind} revision: ${revision}`);
     await this.install(kind, file, true);
   }
 
   async remove(kind: DefinitionKind, id: string): Promise<void> {
+    assertResourceId(id, `${kind} ID`); await this.assertWritable(kind, join(this.root(kind), id));
+    if (!await Bun.file(this.file(kind, id)).exists()) throw new Error(`${kind} does not exist in the writable scope: ${id}`);
     await Promise.all([rm(join(this.root(kind), id), { recursive: true, force: true }), rm(join(this.root(kind), ".history", id), { recursive: true, force: true })]);
   }
 
   async export(kind: DefinitionKind, id: string, destination?: string): Promise<string> {
-    const source = join(this.root(kind), id);
+    const source = (await this.resolve(kind as never, id)).packageRoot;
     const target = resolve(destination ?? `${id}-${kind}`);
     await cp(source, target, { recursive: true, force: true });
     return target;

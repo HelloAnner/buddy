@@ -2,7 +2,7 @@
 
 ## 1. 产品定义
 
-Graph Engineering CLI 是安装在个人电脑上的全局工作流系统，不依附于某个代码项目或当前工作目录。
+Graph Engineering CLI 全局安装，但会从启动目录向上发现最近的项目 `.buddy` 定义作用域；未命中的定义回退到全局 Buddy Home。运行时、认证和结果始终位于全局 Home。
 
 核心概念：
 
@@ -11,7 +11,7 @@ Graph Engineering CLI 是安装在个人电脑上的全局工作流系统，不�
 - Graph 中的 Node 引用一个预定义 Agent。
 - Agent 是可被多张 Graph 复用的领域专家。
 - Graph Runtime 负责确定性调度，Agent 只负责完成节点任务。
-- Graph、Agent、Skill、Tool、运行数据库、临时工作区和交付结果都位于用户目录下的全局隐藏目录。
+- Graph、Agent、Skill、Tool 可位于项目 `.buddy`（项目优先）或全局 Home；运行数据库、认证、临时工作区和交付结果仅位于全局 Home。
 
 逻辑关系：
 
@@ -154,7 +154,7 @@ Pi SDK AgentSession
 
 Worker 与 Scheduler 之间需要一个私有、版本化的 IPC 协议，但不需要兼容公开的 Pi RPC 协议。
 
-Buddy 只有一种 Agent Runtime：内嵌 Pi SDK。用户不需要安装本地 `pi` 命令，Buddy 也不自动读取 `~/.pi`。Worker 保留 Pi SDK 同版本生成的默认 Coding Prompt，再依次追加 Agent `SYSTEM.md` 和 Buddy 执行协议。Agent 的 Tools、Skills、模型和认证全部由 `~/.buddy` 显式管理。
+Buddy 只有一种 Agent Runtime：内嵌 Pi SDK。用户不需要安装本地 `pi` 命令，Buddy 也不自动读取 `~/.pi`。Worker 保留 Pi SDK 同版本生成的默认 Coding Prompt，再依次追加 Agent `SYSTEM.md` 和 Buddy 执行协议。Agent 的 Tools、Skills 由项目优先/全局回退的 Buddy 定义显式管理；模型和认证仅由全局 Buddy Home 管理。
 
 默认提示词不复制为 Buddy 自己维护的静态文本，而是使用 SDK ResourceLoader 提供的 `base`：
 
@@ -244,7 +244,7 @@ Graph 中的 Node：
 - Agent `SYSTEM.md` 在默认 Prompt 后追加，定义“它是谁、擅长什么、最大权限是什么”。
 - Node Prompt 定义“它在当前 Workflow 中要完成什么任务”。
 - Buddy Protocol 定义 Attempt 边界和 `graph_submit` 提交要求。
-- 所有资源从 `~/.buddy` 显式解析，不隐式继承 `~/.pi`。
+- 定义从最近项目 `.buddy` 与全局 Buddy Home 显式解析；不隐式继承 `~/.pi`，运行时与认证始终全局。
 
 ### 2.11 Tool 权限
 

@@ -6,9 +6,9 @@
 |---|---|---|
 | Pi built-in | Embedded Pi SDK | Enabled by name: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls` |
 | Buddy built-in | Buddy source | Runtime-injected, for example `graph_submit` |
-| User Tool | `~/.buddy/definitions/tools/<id>/` | Loaded only when referenced by the active Agent/Node |
+| User Tool | nearest project `.buddy/definitions/tools/<id>/`, then global fallback | Loaded only when referenced by the active Agent/Node; frozen into the global Run Snapshot |
 
-A Skill is a Markdown instruction package. A Tool is executable capability and therefore carries a larger trust boundary.
+A Skill is a Markdown instruction package. A Tool is executable capability and therefore carries a larger trust boundary. Project-first reads and project-default writes apply; pass `--global` for global mutations. Runtime/auth remain global.
 
 ## Package format
 
