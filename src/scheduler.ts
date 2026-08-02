@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BuddyDb, type NodeRow } from "./db.ts";
 import { DefinitionStore, type AgentDefinition, type GraphDefinition } from "./definitions.ts";
 import type { Submission, WorkerJob } from "./worker.ts";
@@ -41,14 +41,18 @@ export class Scheduler {
     for (const node of Object.values(graph.nodes)) {
       if (!agents.has(node.agent)) agents.set(node.agent, await this.store.load("agent", node.agent));
       const agent = agents.get(node.agent)!;
+      if (node.agentVersion && node.agentVersion !== agent.version) throw new Error(`Agent ${agent.id} version ${agent.version} does not match required ${node.agentVersion}`);
       if (node.tools?.some((tool) => !(agent.tools ?? []).includes(tool)))
         throw new Error(`Node requests tools not allowed by agent ${agent.id}`);
       for (const tool of agent.tools ?? []) if (!PI_BUILTIN_TOOLS.has(tool)) await this.store.load("tool", tool);
       for (const skill of agent.skills ?? []) await skills.load(skill);
     }
+    for (const name of Object.keys(supplied)) if (!graph.inputs?.[name]) throw new Error(`Unknown input: ${name}`);
     for (const [name, spec] of Object.entries(graph.inputs ?? {})) {
-      if (spec.required && !supplied[name]) throw new Error(`Missing required input: ${name}`);
-      if (supplied[name] && supplied[name].kind !== spec.type) throw new Error(`Input ${name} must be ${spec.type}`);
+      const input = supplied[name];
+      if (spec.required && !input) throw new Error(`Missing required input: ${name}`);
+      if (input && spec.type === "file" && input.kind !== "file") throw new Error(`Input ${name} must use --file`);
+      if (input && spec.type !== "file" && input.kind !== "string") throw new Error(`Input ${name} must use --value`);
     }
     const runId = crypto.randomUUID();
     const runDir = join(this.home, "runtime", "runs", runId);
@@ -63,21 +67,34 @@ export class Scheduler {
     }
     const revision = await hashDirectory(snapshot);
     const inputManifest: Record<string, unknown> = {};
-    for (const [name, input] of Object.entries(supplied)) {
-      if (input.kind === "string") inputManifest[name] = input;
-      else {
-        const target = join(runDir, "inputs", name, basename(input.value));
-        await mkdir(dirname(target), { recursive: true });
-        await cp(resolve(input.value), target, { recursive: true });
-        inputManifest[name] = { kind: "file", path: relative(runDir, target) };
+    for (const [name, spec] of Object.entries(graph.inputs ?? {})) {
+      const input = supplied[name]; if (!input && spec.default === undefined) continue;
+      if (spec.type === "file") {
+        const source = resolve(input!.value); const info = await stat(source); if (!info.isFile()) throw new Error(`Input ${name} must be a file`);
+        if (spec.maxBytes && info.size > spec.maxBytes) throw new Error(`Input ${name} exceeds ${spec.maxBytes} bytes`);
+        if (spec.extensions?.length && !spec.extensions.includes(extname(source))) throw new Error(`Input ${name} must use extension: ${spec.extensions.join(", ")}`);
+        const target = join(runDir, "inputs", name, basename(source)); await mkdir(dirname(target), { recursive: true }); await cp(source, target);
+        inputManifest[name] = { kind: "file", path: relative(runDir, target), size: info.size };
+        continue;
       }
+      const raw: unknown = input?.value ?? spec.default; let value: unknown = raw;
+      if (spec.type === "number" || spec.type === "integer") {
+        value = typeof raw === "number" ? raw : Number(raw); if (!Number.isFinite(value) || spec.type === "integer" && !Number.isInteger(value)) throw new Error(`Input ${name} must be ${spec.type}`);
+        if (spec.minimum !== undefined && (value as number) < spec.minimum || spec.maximum !== undefined && (value as number) > spec.maximum) throw new Error(`Input ${name} is outside the allowed range`);
+      } else if (spec.type === "boolean") {
+        if (typeof raw === "boolean") value = raw; else if (raw === "true" || raw === "false") value = raw === "true"; else throw new Error(`Input ${name} must be true or false`);
+      } else if (spec.type === "json") { if (typeof raw === "string") try { value = JSON.parse(raw); } catch { throw new Error(`Input ${name} must be valid JSON`); } }
+      else value = String(raw);
+      if (spec.type === "enum" && !spec.values?.includes(value as string)) throw new Error(`Input ${name} must be one of: ${spec.values?.join(", ")}`);
+      if (spec.pattern && !new RegExp(spec.pattern).test(value as string)) throw new Error(`Input ${name} does not match ${spec.pattern}`);
+      inputManifest[name] = { kind: spec.type, value };
     }
     await writeFile(join(runDir, "inputs.json"), `${JSON.stringify(inputManifest, null, 2)}\n`);
     const now = new Date().toISOString();
     this.db.db.transaction(() => {
       this.db.db.query("insert into runs values(?,?,?,?,?,?,?,?,?)").run(runId, graph.id, graph.version, revision, "PENDING", now, null, null, null);
-      const insert = this.db.db.query("insert into nodes(run_id,node_id,agent_id,status,attempt) values(?,?,?,?,0)");
-      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, node.agent, "PENDING");
+      const insert = this.db.db.query("insert into nodes(run_id,node_id,agent_id,status,attempt,model) values(?,?,?,?,0,?)");
+      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, node.agent, "PENDING", agents.get(node.agent)?.model ?? "default");
     })();
     this.notify("run.created", runId, undefined, { graphId });
     return runId;
@@ -104,13 +121,26 @@ export class Scheduler {
         if (!ready.length) throw new Error("No runnable nodes remain");
         await Promise.all(ready.map(([id]) => this.executeNode(runId, graph, id)));
       }
-      const dependedOn = new Set(Object.values(graph.nodes).flatMap((node) => node.dependsOn ?? []));
-      for (const id of Object.keys(graph.nodes).filter((id) => !dependedOn.has(id))) {
-        const row = this.db.listNodes(runId).find((item) => item.node_id === id)!;
-        await cp(join(this.home, "runtime", "runs", runId, "nodes", id, "attempts", String(row.attempt), "outputs"), join(this.home, "runtime", "runs", runId, "deliverables", id), { recursive: true });
+      if (graph.deliverables?.length) {
+        for (const reference of graph.deliverables) {
+          const [nodeId, name] = reference.split("/"); const artifact = this.db.listArtifacts(runId, nodeId).find((item) => item.name === name)!;
+          await mkdir(join(this.home, "runtime", "runs", runId, "deliverables", nodeId, name), { recursive: true });
+          await cp(artifact.path, join(this.home, "runtime", "runs", runId, "deliverables", nodeId, name, basename(artifact.path)));
+        }
+      } else {
+        const dependedOn = new Set(Object.values(graph.nodes).flatMap((node) => node.dependsOn ?? []));
+        for (const id of Object.keys(graph.nodes).filter((id) => !dependedOn.has(id))) {
+          const row = this.db.listNodes(runId).find((item) => item.node_id === id)!;
+          await cp(join(this.home, "runtime", "runs", runId, "nodes", id, "attempts", String(row.attempt), "outputs"), join(this.home, "runtime", "runs", runId, "deliverables", id), { recursive: true });
+        }
       }
-      this.db.db.query("update runs set status='SUCCEEDED',finished_at=? where id=?").run(new Date().toISOString(), runId);
-      this.notify("run.succeeded", runId);
+      if (graph.approval?.required) {
+        this.db.db.query("update runs set status='WAITING_APPROVAL' where id=?").run(runId);
+        this.notify("run.waiting_approval", runId, undefined, { title: graph.approval.title ?? "Approve workflow result" });
+      } else {
+        this.db.db.query("update runs set status='SUCCEEDED',finished_at=? where id=?").run(new Date().toISOString(), runId);
+        this.notify("run.succeeded", runId);
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (this.db.getRun(runId)?.status === "CANCELED") {
@@ -145,10 +175,12 @@ export class Scheduler {
       try {
         const result = await this.spawnWorker(runId, nodeId, attemptDir, graph, agent);
         if (!result.ok) throw new Error(result.submission?.summary || "Agent submitted failure");
-        await this.commitOutputs(runId, nodeId, attempt, attemptDir, result.submission!);
+        await this.commitOutputs(runId, nodeId, attempt, attemptDir, result.submission!, node.outputs, node.requireDecision);
         const finished = new Date().toISOString();
         this.db.db.query("update attempts set status='SUCCEEDED',finished_at=? where run_id=? and node_id=? and number=?").run(finished, runId, nodeId, attempt);
-        this.db.db.query("update nodes set status='SUCCEEDED',finished_at=?,activity=? where run_id=? and node_id=?").run(finished, result.submission?.summary ?? "Completed", runId, nodeId);
+        this.db.db.query("update nodes set status='SUCCEEDED',finished_at=?,activity=?,summary=?,decision=? where run_id=? and node_id=?")
+          .run(finished, result.submission?.summary ?? "Completed", result.submission?.summary ?? null, result.submission?.decision ?? null, runId, nodeId);
+        this.notify("node.submitted", runId, nodeId, result.submission);
         this.notify("node.succeeded", runId, nodeId, { attempt });
         return;
       } catch (error) {
@@ -199,12 +231,14 @@ export class Scheduler {
       while ((newline = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
         if (!line) continue;
-        const event = JSON.parse(line) as { type: string; activity?: string; ok?: boolean; submission?: Submission };
+        const event = JSON.parse(line) as { type: string; activity?: string; ok?: boolean; submission?: Submission; [key: string]: unknown };
         if (event.type === "activity") {
           this.db.db.query("update nodes set activity=? where run_id=? and node_id=?").run(event.activity ?? null, runId, nodeId);
           this.notify("node.activity", runId, nodeId, { activity: event.activity });
+        } else if (event.type === "result") final = { ok: Boolean(event.ok), submission: event.submission };
+        else {
+          const { type, ...data } = event; this.notify(type, runId, nodeId, data);
         }
-        if (event.type === "result") final = { ok: Boolean(event.ok), submission: event.submission };
       }
     }
     const code = await proc.exited;
@@ -216,7 +250,13 @@ export class Scheduler {
     return final;
   }
 
-  private async commitOutputs(runId: string, nodeId: string, attempt: number, attemptDir: string, submission: Submission): Promise<void> {
+  private async commitOutputs(
+    runId: string, nodeId: string, attempt: number, attemptDir: string, submission: Submission,
+    contract?: Record<string, { required?: boolean; mediaType?: string; maxBytes?: number }>, requireDecision?: boolean,
+  ): Promise<void> {
+    if (requireDecision && !submission.decision) throw new Error(`Node ${nodeId} must submit a decision`);
+    for (const [name, spec] of Object.entries(contract ?? {})) if (spec.required && !submission.outputs[name]) throw new Error(`Node ${nodeId} must submit output: ${name}`);
+    if (contract) for (const name of Object.keys(submission.outputs)) if (!contract[name]) throw new Error(`Node ${nodeId} submitted undeclared output: ${name}`);
     const outbox = resolve(attemptDir, "outbox");
     const manifest: Array<Record<string, unknown>> = [];
     for (const [name, supplied] of Object.entries(submission.outputs)) {
@@ -230,10 +270,14 @@ export class Scheduler {
       const digest = await sha256(target);
       const id = `${runId}:${nodeId}:${attempt}:${name}`;
       const createdAt = new Date().toISOString();
-      const mediaType = Bun.file(target).type || null;
+      const mediaType = Bun.file(target).type || null; const spec = contract?.[name];
+      if (spec?.maxBytes && info.size > spec.maxBytes) throw new Error(`Output ${nodeId}/${name} exceeds ${spec.maxBytes} bytes`);
+      if (spec?.mediaType && mediaType !== spec.mediaType) throw new Error(`Output ${nodeId}/${name} must be ${spec.mediaType}, got ${mediaType ?? "unknown"}`);
       this.db.db.query("insert into artifacts values(?,?,?,?,?,?,?,?,?,?)").run(id, runId, nodeId, attempt, name, target, mediaType, info.size, digest, createdAt);
       manifest.push({ id, name, path: relative(join(attemptDir, "outputs"), target), producer: { runId, nodeId, attempt }, mediaType, size: info.size, sha256: digest, createdAt });
     }
-    await writeFile(join(attemptDir, "outputs", "manifest.json"), `${JSON.stringify({ summary: submission.summary, artifacts: manifest }, null, 2)}\n`);
+    await writeFile(join(attemptDir, "outputs", "manifest.json"), `${JSON.stringify({
+      summary: submission.summary, decision: submission.decision, findings: submission.findings, artifacts: manifest,
+    }, null, 2)}\n`);
   }
 }

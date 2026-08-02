@@ -13,6 +13,18 @@ describe("definitions", () => {
     expect(() => validateDag(graph)).toThrow("cycle");
   });
 
+  test("rejects invalid input and output contracts", () => {
+    expect(() => validateDag({ id: "demo", version: "1", nodes: { "../../escape": { agent: "worker" } } })).toThrow("Unsafe node ID");
+    expect(() => validateDag({ id: "demo", version: "1", nodes: { work: { agent: "worker", outputs: { report: {} } } }, deliverables: ["work/missing"] })).toThrow("undeclared output");
+    expect(() => validateDag({ id: "demo", version: "1", inputs: { mode: { type: "enum" } }, nodes: { work: { agent: "worker" } } })).toThrow("requires values");
+  });
+
+  test("rejects a workflow whose installed resources are missing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root); const source = join(root, "source"); await mkdir(source);
+    await writeFile(join(source, "graph.json"), JSON.stringify({ id: "demo", version: "1", nodes: { work: { agent: "missing" } } }));
+    await expect(new DefinitionStore(join(root, "home")).install("graph", join(source, "graph.json"))).rejects.toThrow("Missing Agent");
+  });
+
   test("installs a custom tool package", async () => {
     const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root);
     const source = join(root, "tool"); await mkdir(source, { recursive: true });
@@ -27,9 +39,11 @@ describe("definitions", () => {
   test("installs a graph with its prompt", async () => {
     const root = await mkdtemp(join(tmpdir(), "buddy-test-")); roots.push(root);
     const source = join(root, "source"); await mkdir(join(source, "prompts"), { recursive: true });
+    await writeFile(join(source, "agent.json"), JSON.stringify({ id: "worker", version: "1.0.0" }));
     await writeFile(join(source, "graph.json"), JSON.stringify({ id: "demo", version: "1.0.0", nodes: { work: { agent: "worker", prompt: "./prompts/work.md" } } }));
     await writeFile(join(source, "prompts", "work.md"), "Do work");
     const store = new DefinitionStore(join(root, "home"));
+    await store.install("agent", join(source, "agent.json"));
     expect(await store.install("graph", join(source, "graph.json"))).toBe("demo");
     expect(await store.list("graph")).toEqual(["demo"]);
     expect((await store.load("graph", "demo")).nodes.work.agent).toBe("worker");

@@ -9,17 +9,29 @@
       "description": "The task for the developer"
     }
   },
+  "description": "Produce and independently review a solution before human approval.",
+  "tags": ["development", "review"],
+  "approval": {
+    "required": true,
+    "title": "Approve the reviewed solution"
+  },
   "nodes": {
     "develop": {
       "agent": "developer",
+      "agentVersion": "1.0.0",
       "prompt": "./prompts/develop.md",
+      "outputs": { "solution": { "required": true, "mediaType": "text/markdown" } },
       "timeoutSeconds": 300
     },
     "review": {
       "agent": "reviewer",
+      "agentVersion": "1.0.0",
       "prompt": "./prompts/review.md",
       "dependsOn": ["develop"],
+      "outputs": { "review": { "required": true, "mediaType": "text/markdown" } },
+      "requireDecision": true,
       "timeoutSeconds": 300
     }
-  }
+  },
+  "deliverables": ["develop/solution", "review/review"]
 }

@@ -1,7 +1,8 @@
-# Dependencies and build output
+# Dependencies, build output, and caches
 node_modules/
 dist/
 coverage/
+.cache/
 *.tsbuildinfo
 
 # Local environment and secrets
@@ -17,14 +18,24 @@ coverage/
 *.pid
 *.sock
 
-# Temporary files
+# Logs and temporary files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+bun-debug.log*
 .tmp/
 tmp/
 *.tmp
+*.bak
+*.orig
+*.rej
 *.swp
 *~
 
 # Editors and operating systems
 .DS_Store
+Thumbs.db
 .idea/
 .vscode/
+.history/

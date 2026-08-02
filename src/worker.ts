@@ -25,9 +25,21 @@ export interface WorkerJob {
   model?: string;
   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 }
-export interface Submission { status: string; summary?: string; outputs: Record<string, string> }
+export interface Submission {
+  status: string;
+  summary: string;
+  decision?: "approve" | "changes_required" | "reject";
+  findings?: Array<{ severity: string; title: string; evidence?: string }>;
+  outputs: Record<string, string>;
+}
 
-const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const emit = (value: unknown) => {
+  let line: string;
+  try { line = JSON.stringify(value); } catch { line = JSON.stringify({ type: "worker.serialization_error" }); }
+  // ponytail: bounded event records; move large payloads to artifact storage if 100 KB is insufficient.
+  if (line.length > 100_000) line = JSON.stringify({ type: "worker.payload_truncated", preview: line.slice(0, 100_000) });
+  process.stdout.write(`${line}\n`);
+};
 
 export async function runWorker(jobFile: string): Promise<void> {
   const job = JSON.parse(await readFile(jobFile, "utf8")) as WorkerJob;
@@ -38,7 +50,11 @@ export async function runWorker(jobFile: string): Promise<void> {
     description: "Submit this workflow node's final output files. Paths must be relative to the attempt outbox directory.",
     parameters: Type.Object({
       status: Type.String(),
-      summary: Type.Optional(Type.String()),
+      summary: Type.String({ minLength: 1 }),
+      decision: Type.Optional(Type.Union([Type.Literal("approve"), Type.Literal("changes_required"), Type.Literal("reject")])),
+      findings: Type.Optional(Type.Array(Type.Object({
+        severity: Type.String(), title: Type.String(), evidence: Type.Optional(Type.String()),
+      }))),
       outputs: Type.Record(Type.String(), Type.String()),
     }),
     execute: async (_id, params) => {
@@ -77,7 +93,7 @@ export async function runWorker(jobFile: string): Promise<void> {
     cwd: job.cwd,
     agentDir: job.agentDir,
     settingsManager: settings,
-    systemPromptOverride: (base) => `${base}\n\n${job.systemPrompt}\n\nYou are executing one Buddy workflow node. The current directory is the Attempt workspace. Read frozen inputs from ../input, write deliverables to ../outbox, and finish by calling graph_submit with paths relative to that outbox.`,
+    systemPromptOverride: (base) => `${base}\n\n${job.systemPrompt}\n\nYou are executing one Buddy workflow node. The current directory is the Attempt workspace. Read frozen inputs from ../input, write deliverables to ../outbox, and finish by calling graph_submit with a self-contained summary and paths relative to that outbox.`,
     skillsOverride: () => ({ skills, diagnostics: [] }),
     agentsFilesOverride: () => ({ agentsFiles: [] }),
     promptsOverride: () => ({ prompts: [], diagnostics: [] }),
@@ -108,14 +124,26 @@ export async function runWorker(jobFile: string): Promise<void> {
     settingsManager: settings,
   });
   session.subscribe((event) => {
-    if (event.type === "tool_execution_start") emit({ type: "activity", activity: `Running ${event.toolName}` });
-    if (event.type === "tool_execution_end") emit({ type: "activity", activity: `${event.toolName} ${event.isError ? "failed" : "completed"}` });
+    if (event.type === "tool_execution_start") {
+      emit({ type: "tool.started", toolCallId: event.toolCallId, tool: event.toolName, args: event.args });
+      emit({ type: "activity", activity: `Running ${event.toolName}` });
+    }
+    if (event.type === "tool_execution_end") {
+      emit({ type: "tool.finished", toolCallId: event.toolCallId, tool: event.toolName, result: event.result, isError: event.isError });
+      emit({ type: "activity", activity: `${event.toolName} ${event.isError ? "failed" : "completed"}` });
+    }
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      const message = event.message as typeof event.message & { content?: Array<{ type?: string; text?: string }>; usage?: unknown; stopReason?: string };
+      const text = Array.isArray(message.content) ? message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n") : "";
+      if (text) emit({ type: "agent.message", text, usage: message.usage, stopReason: message.stopReason });
+    }
+    if (event.type === "auto_retry_start") emit({ type: "model.retry", attempt: event.attempt, error: event.errorMessage });
   });
   try {
     await session.prompt(job.prompt);
     if (!submission) {
       emit({ type: "activity", activity: "Requesting required structured submission" });
-      await session.prompt("The node is not complete until you write its output files and call graph_submit. Do that now; do not answer with prose only.");
+      await session.prompt("The node is not complete until you write its output files and call graph_submit with a self-contained summary. Do that now; do not answer with prose only.");
     }
     if (!submission) {
       const last = [...session.messages].reverse().find((message) => message.role === "assistant");

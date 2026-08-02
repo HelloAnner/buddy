@@ -1,1 +1,1 @@
-Read `text` from `../input/run.json`. Call `text_transform` with operation `uppercase`. Write only the transformed text to `../outbox/result.txt`, then call `graph_submit` with status `success` and output name `result`.
+Read `text` from `../input/run.json`. Call `text_transform` with operation `uppercase`. Write only the transformed text to `../outbox/result.txt`, then call `graph_submit` with status `success`, a self-contained summary of the transformation, and output name `result`.

@@ -6,7 +6,14 @@
 - `make install` global installation under `~/.local`.
 - JSON Schema generation for Graph, Agent, and Tool definitions.
 - CLI help for humans and coding agents, including machine-readable JSON.
-- Graph and Agent validate/create/update/list/export/delete commands.
+- Graph and Agent validate/create/update/list/show/export/delete commands.
+- Workflow doctor/inspect/dry-run and model-free submission fixture tests.
+- Complete package history on update and validated Workflow rollback.
+- Strict Node/Input/Output IDs and package-confined prompt path validation.
+- Install-time Agent, Skill, Tool, Tool-permission, model, and provider-credential dependency checks.
+- Optional Agent version pins rechecked at Run creation, plus property-level definition diff.
+- Typed string/file/number/integer/boolean/enum/JSON inputs with defaults and constraints.
+- Required output contracts, media type/size enforcement, decision requirements, and explicit deliverables.
 - Custom Tool manifest, install, Snapshot, and Worker loading pipeline.
 - Agent Skill frontmatter validation, CRUD commands, Snapshot, and progressive runtime loading.
 - DAG validation, dependency scheduling, parallel ready Nodes, retry, timeout, and cancellation.
@@ -16,14 +23,25 @@
 - Embedded Pi SDK Worker with default-prompt inheritance.
 - Explicit Agent model, thinking level, Skills, and Tool allowlist.
 - Structured `graph_submit`, SHA-256 manifests, and terminal deliverables.
-- TUI Workflow selection, input collection, and single-Run status center.
-- Command/JSON Run execution and inspection.
+- One-lifecycle, alternate-screen full-screen TUI.
+- Searchable Workflow selection and consolidated, validated Run input form.
+- Responsive topological Stage/Node view with live details and progress.
+- Original Run inputs, automatic final conclusions, reviewer recommendation/findings, and output summary.
+- Node model, Attempt/activity/output details, full Tool arguments/results, Run evidence log, Artifact list, and text preview.
+- Structured `graph_submit` decision and evidence-backed findings.
+- Durable Workflow approval gate with `WAITING_APPROVAL`, approve/reject/request-changes TUI and CLI actions, actor, time, comment, and audit event.
+- Safe owner cancellation confirmation and attach/quit behavior.
+- Event-driven owner updates and low-frequency polling for attached Runs.
+- Keyboard help and ANSI-width-safe responsive rendering.
+- Command/JSON Run execution; Workflow/status Run discovery; comprehensive inspection and final results.
+- Followable NDJSON evidence stream with Node filters, Tool calls/results, Agent text, submissions, retries, and errors.
+- Artifact listing, text display, export, and SHA-256 verification.
 - Real two-Agent development/review example and end-to-end execution.
 
 ## Partially implemented or intentionally minimal
 
-- TUI shows dependency-aware Node rows and details; complex DAG lane layout is still minimal.
-- Events drive latest activity, but complete Pi session transcripts are not persisted.
+- TUI groups Nodes by topological Stage; decorative multi-lane ASCII edges are intentionally still minimal.
+- Events persist observable Agent text and complete Tool calls/results, but hidden model chain-of-thought is intentionally not exposed; token usage and cost aggregation are not yet displayed.
 - Attempt directories isolate normal operation, but there is no OS/container sandbox preventing a malicious `bash` Tool from escaping.
 - Cancellation is cooperative through Worker termination and state polling.
 
@@ -31,7 +49,6 @@
 
 These were discussed as later enterprise or workflow-language work, not completed MVP behavior:
 
-- approval Node and durable human approval commands;
 - conditional routing and failure fallback edges;
 - compensation/Saga Nodes;
 - `foreach`, `repeatUntil`, or arbitrary cycles;

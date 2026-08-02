@@ -1,1 +1,1 @@
-Read the original task from `../input/run.json` and the developer artifact under `../input/develop/`. Write your verdict to `../outbox/review.md`, then call `graph_submit` with status `success` and output name `review`.
+Read the original task from `../input/run.json` and the developer artifact under `../input/develop/`. Write a clear verdict to `../outbox/review.md`. Then call `graph_submit` with status `success`, a self-contained summary, decision `approve`, `changes_required`, or `reject`, concrete findings with severity/title/evidence, and output name `review`.

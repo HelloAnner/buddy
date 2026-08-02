@@ -26,7 +26,7 @@ Authoring and execution are deliberately separate:
 1. **Engineer** — a developer, optionally assisted by a coding agent, creates and validates reusable Agent and Graph definitions through the CLI.
 2. **Install** — Buddy stores those definitions as fixed, inspectable files.
 3. **Run** — a user or automation selects an existing Graph and supplies inputs.
-4. **Observe** — Buddy deterministically schedules the DAG, isolates every attempt, validates artifacts, and records state.
+4. **Observe and decide** — Buddy shows the frozen request, Tool evidence, artifacts, final conclusions, reviewer recommendation, and durable human approval.
 
 Natural language may eventually help select or trigger an existing Graph, but it does not redesign the workflow at runtime. **Flexibility belongs to engineering; determinism belongs to execution.**
 
@@ -40,6 +40,7 @@ Natural language may eventually help select or trigger an existing Graph, but it
 | **Artifact-first handoff** | Nodes communicate through immutable files and structured manifests, not private conversations. |
 | **Isolated attempts** | Every attempt receives frozen inputs and its own workspace, outbox, outputs, logs, and session. |
 | **Local-first state** | Definitions live on disk; runtime state lives in SQLite; both remain inspectable. |
+| **Human approval** | Agent review is a recommendation; configured Runs pause until an audited human decision. |
 | **One core, two clients** | Humans use the full-screen TUI; scripts and coding agents use commands and JSON. |
 
 ## How it works
@@ -136,10 +137,15 @@ The Run Center focuses on one Run: DAG state, current activity, attempts, failur
 
 ```bash
 buddy run <workflow> --no-ui --value key=value --file spec=./spec.md
-buddy status <run-id>
-buddy status <run-id> --json
-buddy logs <run-id>
-buddy cancel <run-id>
+buddy runs <workflow> --status RUNNING --json
+buddy inspect <run-id> --json
+buddy result <run-id>
+buddy logs <run-id> --follow
+buddy evidence <run-id> --node review --json
+buddy artifacts <run-id>
+buddy artifact <run-id> review/review --output review.md
+buddy verify <run-id>
+buddy approve <run-id> --comment "Evidence reviewed"
 ```
 
 This interface is intended for shell scripts, CI, coding agents, and future clients. Both modes use the same application core and runtime state.
@@ -156,6 +162,7 @@ Buddy definitions are plain JSON validated against generated JSON Schemas.
   "inputs": {
     "task": { "type": "string", "required": true }
   },
+  "approval": { "required": true },
   "nodes": {
     "develop": {
       "agent": "developer",

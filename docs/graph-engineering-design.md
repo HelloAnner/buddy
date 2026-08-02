@@ -306,7 +306,7 @@ Graph 可以声明入口输入：
 示例：
 
 ```bash
-graph run software-development \
+buddy run software-development \
   --file requirements=./requirements.md \
   --value language=typescript
 ```
@@ -477,12 +477,16 @@ SKIPPED
 CANCELED
 ```
 
-审批节点未来可以增加：
+Run 级审批门使用：
 
 ```text
 WAITING_APPROVAL
+SUCCEEDED
 REJECTED
+CHANGES_REQUESTED
 ```
+
+Agent Review 只是结构化建议；配置 `approval.required` 的 Run 在 DAG 执行完成后进入 `WAITING_APPROVAL`，只有持久化的人类决定才能进入最终业务状态。
 
 ## 8. 第一版范围
 
@@ -508,7 +512,8 @@ REJECTED
 - Workflow 选择和 Run Input 表单
 - 单 Run TUI Center
 - DAG、节点详情和实时状态展示
-- Attention、日志和产物视图
+- Attention、执行证据、自动结论和产物视图
+- 持久化人工审批门及 CLI/TUI 决策
 - Workflow 与 Agent 的命令式管理
 
 暂不实现：
@@ -537,7 +542,7 @@ REJECTED
 7. Tool 的安装、信任、沙箱和版本机制。
 8. Skill 的版本及依赖管理。
 9. Worker 并发数、资源配额和超时策略。
-10. 人工审批的持久化模型。
+10. 企业身份、RBAC、审批角色和多人会签策略。
 11. Run、日志和工作区的清理与保留策略。
 12. Definitions 的导入、导出、备份和跨电脑迁移。
 13. 用户关闭 TUI 后，当前 Run 是取消、转为后台，还是等待重新 attach。
@@ -569,13 +574,13 @@ graph
 打开 Workflow 选择器；选定后配置输入、创建 Run，并进入该 Run 的专用 Center。
 
 ```bash
-graph run software-development
+buddy run software-development
 ```
 
 跳过 Workflow 选择器，直接进入输入配置和 Run Center。
 
 ```bash
-graph attach <run-id>
+buddy attach <run-id>
 ```
 
 重新打开已有 Run 的 Center。具体后台生命周期仍待设计。
@@ -583,14 +588,14 @@ graph attach <run-id>
 ### 11.2 非交互入口
 
 ```bash
-graph run software-development --no-ui \
+buddy run software-development --no-ui \
   --file requirements=./requirements.md \
   --value language=typescript
 
-graph status <run-id>
-graph status <run-id> --json
-graph cancel <run-id>
-graph logs <run-id>
+buddy status <run-id>
+buddy status <run-id> --json
+buddy cancel <run-id>
+buddy logs <run-id>
 ```
 
 默认输出适合终端阅读；`--json` 用于脚本和其他 Coding Agent 调用。
@@ -640,21 +645,21 @@ Workflow 和 Agent 通过 JSON、JSON Schema 和稳定命令管理。Claude Code
 ### 13.1 Workflow 命令
 
 ```bash
-graph workflow validate ./graph.json
-graph workflow create --file ./graph.json
-graph workflow update software-development --file ./graph.json
-graph workflow export software-development
-graph workflow delete software-development
+buddy workflow validate ./graph.json
+buddy workflow create --file ./graph.json
+buddy workflow update software-development --file ./graph.json
+buddy workflow export software-development
+buddy workflow delete software-development
 ```
 
 ### 13.2 Agent 命令
 
 ```bash
-graph agent validate ./reviewer/agent.json
-graph agent create --file ./reviewer/agent.json
-graph agent update reviewer --file ./reviewer/agent.json
-graph agent export reviewer
-graph agent delete reviewer
+buddy agent validate ./reviewer/agent.json
+buddy agent create --file ./reviewer/agent.json
+buddy agent update reviewer --file ./reviewer/agent.json
+buddy agent export reviewer
+buddy agent delete reviewer
 ```
 
 第一版不为嵌套 Graph 结构设计大量细碎命令参数。复杂定义以 JSON 文件为交付单元，CLI 负责校验、安装、更新和导出。
@@ -686,7 +691,7 @@ Select a Workflow
 采用“命令参数预填 + TUI 补全”。
 
 ```bash
-graph run development --value language=typescript
+buddy run development --value language=typescript
 ```
 
 行为：

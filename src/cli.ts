@@ -1,14 +1,16 @@
 #!/usr/bin/env bun
 
+import { createHash } from "node:crypto";
 import { chmod, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { buddyHome } from "./paths.ts";
 import { BuddyDb } from "./db.ts";
-import { DefinitionStore, readDefinition, writeSchemas, type DefinitionKind } from "./definitions.ts";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { DefinitionStore, readDefinition, writeSchemas, type DefinitionKind, type GraphDefinition, type GraphDiagnostic } from "./definitions.ts";
 import { Scheduler, type RunInput } from "./scheduler.ts";
 import { readSkill, SkillStore } from "./skills.ts";
-import { collectInputs, selectWorkflow, showRun } from "./tui.ts";
+import { runTui } from "./tui.ts";
 
 const VERSION = "0.1.0";
 const args = process.argv.slice(2);
@@ -35,6 +37,42 @@ function pairs(values: string[], kind: RunInput["kind"]): Record<string, RunInpu
     return [entry.slice(0, index), { kind, value: entry.slice(index + 1) }];
   }));
 }
+const activeRun = (status?: string) => status === "PENDING" || status === "RUNNING";
+async function runInspection(db: BuddyDb, id: string) {
+  const run = db.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
+  const inputFile = join(home, "runtime", "runs", id, "inputs.json");
+  const inputs = JSON.parse(await readFile(inputFile, "utf8"));
+  return { run, inputs, nodes: db.listNodes(id), approval: db.getApproval(id), artifacts: db.listArtifacts(id) };
+}
+function printEvent(event: { sequence: number; created_at: string; node_id: string | null; type: string; data: string }, json: boolean) {
+  if (json) return console.log(JSON.stringify({ ...event, data: JSON.parse(event.data) }));
+  const data = JSON.parse(event.data) as Record<string, unknown>; const detail = data.activity ?? data.tool ?? data.summary ?? data.error ?? data.text ?? "";
+  console.log(`${String(event.sequence).padStart(5)} ${event.created_at} ${event.node_id ?? "-"} ${event.type}${detail ? ` ${typeof detail === "string" ? detail : JSON.stringify(detail)}` : ""}`);
+  if (["tool.started", "tool.finished", "node.submitted", "agent.message"].includes(event.type)) console.log(JSON.stringify(data, null, 2));
+}
+
+function graphStages(graph: GraphDefinition) {
+  const left = new Set(Object.keys(graph.nodes)), done = new Set<string>(), stages: string[][] = [];
+  while (left.size) { const stage = [...left].filter((id) => (graph.nodes[id].dependsOn ?? []).every((dep) => done.has(dep))); if (!stage.length) throw new Error("Graph contains a cycle"); stages.push(stage); for (const id of stage) { left.delete(id); done.add(id); } }
+  return stages;
+}
+async function graphTarget(store: DefinitionStore, target: string) { return await Bun.file(target).exists() ? readDefinition("graph", target) : store.load("graph", target); }
+async function runtimeDiagnostics(store: DefinitionStore, graph: GraphDefinition): Promise<GraphDiagnostic[]> {
+  const diagnostics: GraphDiagnostic[] = []; let auth: Record<string, unknown> = {};
+  try { auth = JSON.parse(await readFile(join(home, "runtime", "pi", "auth.json"), "utf8")); } catch {}
+  const runtime = await ModelRuntime.create({ authPath: join(home, "runtime", "pi", "auth.json"), modelsPath: join(home, "runtime", "pi", "models.json") });
+  for (const agentId of new Set(Object.values(graph.nodes).map((node) => node.agent))) {
+    let agent; try { agent = await store.load("agent", agentId); } catch { continue; } const configured = agent.model ?? "default"; if (configured === "default") continue;
+    const slash = configured.indexOf("/"); const provider = configured.slice(0, slash), model = configured.slice(slash + 1);
+    diagnostics.push(runtime.getModel(provider, model) ? { level: "ok", resource: `agent:${agentId}`, message: `Model ${configured} is available` } : { level: "error", resource: `agent:${agentId}`, message: `Unknown model: ${configured}` });
+    diagnostics.push(auth[provider] ? { level: "ok", resource: `agent:${agentId}`, message: `Credentials for ${provider} are configured` } : { level: "error", resource: `agent:${agentId}`, message: `Missing credentials for ${provider}` });
+  }
+  return diagnostics;
+}
+function flatten(value: unknown, path = "", result: Record<string, unknown> = {}) {
+  if (value && typeof value === "object" && !Array.isArray(value)) for (const [key, child] of Object.entries(value)) flatten(child, path ? `${path}.${key}` : key, result);
+  else result[path] = value; return result;
+}
 
 async function definitions(kind: DefinitionKind, action?: string) {
   const store = new DefinitionStore(home);
@@ -50,10 +88,56 @@ async function definitions(kind: DefinitionKind, action?: string) {
       const file = args[2]; if (!file) throw new Error(`Usage: buddy ${noun} validate <file>`);
       const value = await readDefinition(kind as never, file); console.log(`Valid ${kind}: ${(value as { id: string }).id}`); return;
     }
+    case "show": {
+      const id = args[2]; if (!id) throw new Error(`Usage: buddy ${noun} show <id>`); console.log(JSON.stringify(await store.load(kind as never, id), null, 2)); return;
+    }
+    case "doctor": case "inspect": case "dry-run": case "test": {
+      if (kind !== "graph") throw new Error(`${action} is only available for workflows`); const target = args[2]; if (!target) throw new Error(`Usage: buddy workflow ${action} <id|graph.json>`);
+      const graph = await graphTarget(store, target); const diagnostics = [...await store.diagnoseGraph(graph), ...await runtimeDiagnostics(store, graph)]; const errors = diagnostics.filter((item) => item.level === "error"); const stages = graphStages(graph);
+      if (action === "test") {
+        if (errors.length) throw new Error(`Workflow doctor failed:\n${errors.map((item) => `- ${item.message}`).join("\n")}`);
+        const fixtureFile = option("--fixture"); if (!fixtureFile) throw new Error("Usage: buddy workflow test <id|graph.json> --fixture <fixture.json>");
+        const fixture = JSON.parse(await readFile(fixtureFile, "utf8")) as { nodes?: Record<string, { decision?: string; outputs?: Record<string, unknown> }> };
+        for (const [nodeId, node] of Object.entries(graph.nodes)) {
+          const result = fixture.nodes?.[nodeId]; if (!result) throw new Error(`Fixture missing node: ${nodeId}`);
+          for (const [name, spec] of Object.entries(node.outputs ?? {})) if (spec.required && !result.outputs?.[name]) throw new Error(`Fixture ${nodeId} missing output: ${name}`);
+          if (node.requireDecision && !["approve", "changes_required", "reject"].includes(result.decision ?? "")) throw new Error(`Fixture ${nodeId} requires a valid decision`);
+        }
+        console.log(`Workflow fixture passed: ${graph.id}`); return;
+      }
+      const report = { graph: { id: graph.id, name: graph.name, version: graph.version, description: graph.description, tags: graph.tags }, inputs: graph.inputs ?? {}, stages: stages.map((nodes, index) => ({ stage: index + 1, nodes: nodes.map((id) => ({ id, ...graph.nodes[id] })) })), deliverables: graph.deliverables ?? [], approval: graph.approval, diagnostics };
+      if (args.includes("--json")) console.log(JSON.stringify(report, null, 2));
+      else {
+        console.log(`${graph.name ?? graph.id} · ${graph.version}${graph.description ? `\n${graph.description}` : ""}\n\nInputs\n${Object.entries(graph.inputs ?? {}).map(([name, spec]) => `  ${name}  ${spec.type}${spec.required ? "  required" : spec.default !== undefined ? `  default=${JSON.stringify(spec.default)}` : ""}`).join("\n") || "  None"}\n\nExecution plan`);
+        for (const [index, nodes] of stages.entries()) { console.log(`  Stage ${index + 1}`); for (const id of nodes) console.log(`    ${id} → ${graph.nodes[id].agent}${graph.nodes[id].outputs ? ` → ${Object.keys(graph.nodes[id].outputs).join(",")}` : ""}`); }
+        console.log(`\nDeliverables\n${graph.deliverables?.map((item) => `  ${item}`).join("\n") ?? "  Terminal Node outputs"}\n\nApproval\n  ${graph.approval?.required ? graph.approval.title ?? "Required" : "Not required"}\n\nDiagnostics`);
+        for (const item of diagnostics) console.log(`  ${item.level === "ok" ? "✓" : "×"} ${item.resource}: ${item.message}`);
+      }
+      if (errors.length) process.exitCode = 1; return;
+    }
     case "create":
     case "update": {
-      const file = option("--file"); if (!file) throw new Error(`Usage: buddy ${noun} ${action} --file <file>`);
+      const file = option("--file"); if (!file) throw new Error(`Usage: buddy ${noun} ${action}${action === "update" ? " <id>" : ""} --file <file>`);
+      const value = await readDefinition(kind as never, file) as { id: string };
+      if (kind === "graph") {
+        const errors = [...await store.diagnoseGraph(value as GraphDefinition), ...await runtimeDiagnostics(store, value as GraphDefinition)].filter((item) => item.level === "error");
+        if (errors.length) throw new Error(`Workflow doctor failed:\n${errors.map((item) => `- ${item.resource}: ${item.message}`).join("\n")}`);
+      }
+      if (action === "update" && args[2] && !args[2].startsWith("--") && args[2] !== value.id) throw new Error(`Update ID ${args[2]} does not match definition ID ${value.id}`);
       const id = await store.install(kind, file, action === "update"); console.log(`${action === "create" ? "Created" : "Updated"} ${kind}: ${id}`); return;
+    }
+    case "diff": {
+      const id = args[2], file = option("--file"); if (!id || !file) throw new Error(`Usage: buddy ${noun} diff <id> --file <file>`);
+      const before = flatten(await store.load(kind as never, id)), after = flatten(await readDefinition(kind as never, file)); const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+      const changes = keys.filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+      if (!changes.length) console.log("No changes"); else for (const key of changes) { console.log(`- ${key}: ${JSON.stringify(before[key])}`); console.log(`+ ${key}: ${JSON.stringify(after[key])}`); } return;
+    }
+    case "history": {
+      const id = args[2]; if (!id) throw new Error(`Usage: buddy ${noun} history <id>`); for (const revision of await store.history(kind, id)) console.log(revision); return;
+    }
+    case "rollback": {
+      const id = args[2], revision = args[3]; if (!id || !revision) throw new Error(`Usage: buddy ${noun} rollback <id> <revision>`);
+      await store.rollback(kind, id, revision); console.log(`Rolled back ${kind}: ${id} → ${revision}`); return;
     }
     case "delete": {
       const id = args[2]; if (!id) throw new Error(`Usage: buddy ${noun} delete <id>`);
@@ -86,21 +170,32 @@ async function skills(action?: string) {
   }
 }
 
+async function cancelRun(db: BuddyDb, id: string) {
+  if (!db.getRun(id)) throw new Error(`Unknown run: ${id}`);
+  db.db.transaction(() => {
+    db.db.query("update runs set status='CANCELED' where id=? and status in ('PENDING','RUNNING')").run(id);
+    db.db.query("update nodes set status='CANCELED' where run_id=? and status='PENDING'").run(id);
+  })();
+  db.event(id, "run.cancel_requested");
+}
+
 async function run(graphArg?: string) {
   await initHome(); const db = await BuddyDb.open(home); const store = new DefinitionStore(home);
+  const preset = { ...pairs(repeated("--value"), "string"), ...pairs(repeated("--file"), "file") };
   try {
-    const graphId = graphArg ?? (process.stdin.isTTY ? await selectWorkflow(store) : undefined);
-    if (!graphId) return;
-    const graph = await store.load("graph", graphId);
-    const preset = { ...pairs(repeated("--value"), "string"), ...pairs(repeated("--file"), "file") };
-    const inputs = args.includes("--no-ui") ? preset : await collectInputs(graph, preset);
-    if (!inputs) return;
-    const scheduler = new Scheduler(home, db, args.includes("--no-ui")
-      ? (event) => { if (event.type !== "node.activity") console.log(`${event.type}${event.nodeId ? ` ${event.nodeId}` : ""}`); } : undefined);
-    const runId = await scheduler.createRun(graphId, inputs);
     if (args.includes("--no-ui")) {
-      console.log(`Run ${runId}`); await scheduler.execute(runId);
-    } else await showRun(db, runId, graph, () => scheduler.execute(runId));
+      if (!graphArg) throw new Error("--no-ui requires a workflow ID");
+      const scheduler = new Scheduler(home, db, (event) => { if (event.type !== "node.activity") console.log(`${event.type}${event.nodeId ? ` ${event.nodeId}` : ""}`); });
+      const runId = await scheduler.createRun(graphArg, preset); console.log(`Run ${runId}`); await scheduler.execute(runId); return;
+    }
+    await runTui(db, store, {
+      start: async (graphId, inputs, onEvent) => {
+        const scheduler = new Scheduler(home, db, onEvent); const runId = await scheduler.createRun(graphId, inputs);
+        return { runId, execution: scheduler.execute(runId) };
+      },
+      cancel: async (runId) => cancelRun(db, runId),
+      decide: async (runId, decision) => db.decide(runId, decision, process.env.USER ?? "local-user"),
+    }, { graphId: graphArg, preset });
   } finally { db.close(); }
 }
 
@@ -120,25 +215,73 @@ async function main() {
       const id = args[1]; if (!id) throw new Error("Usage: buddy attach <run-id>");
       const db = await BuddyDb.open(home); const runRow = db.getRun(id); if (!runRow) { db.close(); throw new Error(`Unknown run: ${id}`); }
       const graph = JSON.parse(await readFile(join(home, "runtime", "runs", id, "snapshot", "graph", "graph.json"), "utf8"));
-      await showRun(db, id, graph, async () => {}); db.close(); return;
+      const store = new DefinitionStore(home);
+      await runTui(db, store, {
+        start: async () => { throw new Error("Attach cannot start a Run"); }, cancel: async () => {},
+        decide: async (runId, decision) => db.decide(runId, decision, process.env.USER ?? "local-user"),
+      }, { attachRunId: id, attachGraph: graph });
+      db.close(); return;
     }
     case "cancel": {
       const id = args[1]; if (!id) throw new Error("Usage: buddy cancel <run-id>");
+      const db = await BuddyDb.open(home); await cancelRun(db, id); db.close(); console.log(`Canceled ${id}`); return;
+    }
+    case "approve": case "reject": case "request-changes": {
+      const id = args[1]; if (!id) throw new Error(`Usage: buddy ${args[0]} <run-id> [--comment <text>]`);
+      const decision = args[0] === "approve" ? "APPROVED" : args[0] === "reject" ? "REJECTED" : "CHANGES_REQUESTED";
+      const db = await BuddyDb.open(home); db.decide(id, decision, process.env.USER ?? "local-user", option("--comment")); db.close();
+      console.log(`${decision.replaceAll("_", " ")}: ${id}`); return;
+    }
+    case "runs": {
+      const graphId = args[1]?.startsWith("-") ? undefined : args[1]; const db = await BuddyDb.open(home);
+      const rows = db.listRuns(graphId, option("--status")); db.close();
+      console.log(args.includes("--json") ? JSON.stringify(rows, null, 2) : rows.map((row) => `${row.status.padEnd(18)} ${row.id}  ${row.graph_id}  ${row.created_at}`).join("\n")); return;
+    }
+    case "status": case "inspect": {
+      const id = args[1]; if (!id) throw new Error(`Usage: buddy ${args[0]} <run-id> [--json]`);
+      const db = await BuddyDb.open(home); const data = await runInspection(db, id); db.close();
+      if (args.includes("--json")) console.log(JSON.stringify(data, null, 2));
+      else {
+        console.log(`${data.run.status} ${data.run.graph_id} ${data.run.id}${data.run.error ? `\nError: ${data.run.error}` : ""}\n\nInputs\n${Object.entries(data.inputs).map(([name, input]) => `  ${name}: ${JSON.stringify(input)}`).join("\n")}\n\nNodes`);
+        for (const node of data.nodes) console.log(`  ${node.status.padEnd(10)} ${node.node_id}  ${node.model ?? "default"}${node.decision ? `  ${node.decision}` : ""}\n    ${node.summary ?? node.error ?? node.activity ?? "Waiting"}`);
+        console.log(`\nArtifacts\n${data.artifacts.map((artifact) => `  ${artifact.node_id}/${artifact.name}  ${artifact.size} B  ${artifact.id}`).join("\n") || "  None"}`);
+        if (data.approval) console.log(`\nHuman decision\n  ${data.approval.decision} by ${data.approval.actor}${data.approval.comment ? ` — ${data.approval.comment}` : ""}`);
+      } return;
+    }
+    case "result": {
+      const id = args[1]; if (!id) throw new Error("Usage: buddy result <run-id> [--json]"); const db = await BuddyDb.open(home); const data = await runInspection(db, id);
+      const graph = JSON.parse(await readFile(join(home, "runtime", "runs", id, "snapshot", "graph", "graph.json"), "utf8"));
+      const dependedOn = new Set(Object.values(graph.nodes as Record<string, { dependsOn?: string[] }>).flatMap((node) => node.dependsOn ?? []));
+      const result = { run: data.run, inputs: data.inputs, conclusions: data.nodes.filter((node) => !dependedOn.has(node.node_id) || node.status === "FAILED").map((node) => ({ nodeId: node.node_id, model: node.model, status: node.status, decision: node.decision, summary: node.summary, error: node.error })), approval: data.approval, artifacts: data.artifacts };
+      db.close(); console.log(args.includes("--json") ? JSON.stringify(result, null, 2) : `${result.run.status} ${result.run.graph_id}${result.run.error ? `\nError: ${result.run.error}` : ""}\n\nOriginal request\n${Object.entries(result.inputs).map(([name, input]) => `  ${name}: ${JSON.stringify(input)}`).join("\n")}\n\nFinal conclusions\n${result.conclusions.map((item) => `  ${item.nodeId} [${item.decision ?? item.status}] ${item.summary ?? item.error ?? "No summary"}`).join("\n")}\n\nArtifacts\n${result.artifacts.map((artifact) => `  ${artifact.node_id}/${artifact.name} (${artifact.size} B)`).join("\n")}${result.approval ? `\n\nHuman decision\n  ${result.approval.decision} by ${result.approval.actor}` : ""}`); return;
+    }
+    case "logs": case "evidence": {
+      const id = args[1]; if (!id) throw new Error(`Usage: buddy ${args[0]} <run-id> [--follow] [--node <id>] [--json]`);
       const db = await BuddyDb.open(home); if (!db.getRun(id)) { db.close(); throw new Error(`Unknown run: ${id}`); }
-      db.db.transaction(() => {
-        db.db.query("update runs set status='CANCELED' where id=? and status in ('PENDING','RUNNING')").run(id);
-        db.db.query("update nodes set status='CANCELED' where run_id=? and status='PENDING'").run(id);
-      })(); db.event(id, "run.cancel_requested"); db.close(); console.log(`Canceled ${id}`); return;
+      const json = args.includes("--json"); const node = option("--node"); let sequence = 0;
+      do {
+        for (const event of db.listEventsAfter(id, sequence)) { sequence = event.sequence; if (!node || event.node_id === node) printEvent(event, json); }
+        if (!args.includes("--follow") || !activeRun(db.getRun(id)?.status)) break; await Bun.sleep(500);
+      } while (true);
+      db.close(); return;
     }
-    case "status": {
-      const id = args[1]; if (!id) throw new Error("Usage: buddy status <run-id> [--json]");
-      const db = await BuddyDb.open(home); const data = { run: db.getRun(id), nodes: db.listNodes(id) }; db.close();
-      if (!data.run) throw new Error(`Unknown run: ${id}`);
-      console.log(args.includes("--json") ? JSON.stringify(data, null, 2) : `${data.run.status} ${data.run.graph_id}\n${data.nodes.map((n) => `${n.status.padEnd(10)} ${n.node_id}`).join("\n")}`); return;
+    case "artifacts": {
+      const id = args[1]; if (!id) throw new Error("Usage: buddy artifacts <run-id> [--node <id>] [--json]"); const db = await BuddyDb.open(home);
+      if (!db.getRun(id)) { db.close(); throw new Error(`Unknown run: ${id}`); } const rows = db.listArtifacts(id, option("--node")); db.close();
+      console.log(args.includes("--json") ? JSON.stringify(rows, null, 2) : rows.map((row) => `${row.node_id}/${row.name}  ${row.media_type ?? "file"}  ${row.size} B  ${row.sha256}\n  ${row.id}`).join("\n")); return;
     }
-    case "logs": {
-      const id = args[1]; if (!id) throw new Error("Usage: buddy logs <run-id>");
-      const db = await BuddyDb.open(home); for (const event of db.listEvents(id)) console.log(JSON.stringify(event)); db.close(); return;
+    case "artifact": {
+      const id = args[1], selector = args[2]; if (!id || !selector) throw new Error("Usage: buddy artifact <run-id> <artifact-id|node/name> [--output <file>]"); const db = await BuddyDb.open(home);
+      const artifact = db.getArtifact(selector) ?? db.listArtifacts(id).find((row) => `${row.node_id}/${row.name}` === selector || row.name === selector); db.close();
+      if (!artifact || artifact.run_id !== id) throw new Error(`Unknown artifact: ${selector}`); const output = option("--output");
+      if (output) { await cp(artifact.path, output); console.log(output); }
+      else if (artifact.media_type?.startsWith("text/") || ["application/json", "application/xml"].includes(artifact.media_type ?? "")) process.stdout.write(await readFile(artifact.path));
+      else console.log(`${artifact.path}\n${artifact.media_type ?? "binary"} · ${artifact.size} B · sha256:${artifact.sha256}`); return;
+    }
+    case "verify": {
+      const id = args[1]; if (!id) throw new Error("Usage: buddy verify <run-id> [--json]"); const db = await BuddyDb.open(home);
+      if (!db.getRun(id)) { db.close(); throw new Error(`Unknown run: ${id}`); } const results = await Promise.all(db.listArtifacts(id).map(async (artifact) => ({ artifact: `${artifact.node_id}/${artifact.name}`, ok: createHash("sha256").update(await readFile(artifact.path)).digest("hex") === artifact.sha256 }))); db.close();
+      console.log(args.includes("--json") ? JSON.stringify(results, null, 2) : results.map((item) => `${item.ok ? "OK" : "FAILED"} ${item.artifact}`).join("\n")); if (results.some((item) => !item.ok)) process.exitCode = 1; return;
     }
     case "auth": {
       if (args[1] !== "import-pi") throw new Error("Usage: buddy auth import-pi [--from ~/.pi/agent]");
@@ -164,18 +307,48 @@ async function main() {
     default: throw new Error(`Unknown command: ${args[0]}\n\n${help}`);
   }
 }
-const help = `buddy ${VERSION} — deterministic Agent workflows\n\nUsage:\n  buddy                              Select and run a workflow in the TUI\n  buddy run <workflow> [options]     Start one workflow\n  buddy workflow <command>           Manage workflow definitions\n  buddy agent <command>              Manage reusable agents\n  buddy tool <command>               Manage executable Tools\n  buddy skill <command>              Manage instructional Skills\n  buddy status <run-id> [--json]     Inspect a Run\n  buddy logs <run-id>                Print the event stream\n  buddy attach <run-id>              Open a Run Center\n  buddy cancel <run-id>              Cancel a Run\n  buddy auth import-pi               Import local Pi credentials\n  buddy init | home | schema | version\n\nHelp for humans and coding agents:\n  buddy help ai                      Complete authoring and lifecycle guide\n  buddy help workflow               Workflow JSON rules and example\n  buddy help agent                  Agent JSON rules and example\n  buddy help tool                   Tool package rules and example\n  buddy help skill                  Skill package rules\n  buddy help run                    Run options and automation\n  buddy help --json                  Machine-readable command reference`;
+const help = `buddy ${VERSION} — deterministic Agent workflows\n\nUsage:\n  buddy                              Select and run a workflow in the TUI\n  buddy run <workflow> [options]     Start one workflow\n  buddy workflow <command>           Manage workflow definitions\n  buddy agent <command>              Manage reusable agents\n  buddy tool <command>               Manage executable Tools\n  buddy skill <command>              Manage instructional Skills\n  buddy runs [workflow]              List Run IDs by Workflow/status
+  buddy inspect <run-id>             Inputs, Nodes, errors, files, approval
+  buddy result <run-id>              Original request and final conclusions
+  buddy logs <run-id> [--follow]     Follow execution events
+  buddy evidence <run-id>            Tool calls/results and Agent messages
+  buddy artifacts <run-id>           List generated files and hashes
+  buddy artifact <run-id> <name>     Print or export a generated file
+  buddy verify <run-id>              Verify generated file checksums
+  buddy status <run-id> [--json]     Structured Run state
+  buddy attach <run-id>              Open a Run Center\n  buddy cancel <run-id>              Cancel a Run\n  buddy approve <run-id>             Approve a waiting Run\n  buddy reject <run-id>              Reject a waiting Run\n  buddy request-changes <run-id>     Request changes on a waiting Run\n  buddy auth import-pi               Import local Pi credentials\n  buddy init | home | schema | version\n\nHelp for humans and coding agents:\n  buddy help ai                      Complete authoring and lifecycle guide\n  buddy help workflow               Workflow JSON rules and example\n  buddy help agent                  Agent JSON rules and example\n  buddy help tool                   Tool package rules and example\n  buddy help skill                  Skill package rules\n  buddy help run                    Run options and automation\n  buddy help --json                  Machine-readable command reference`;
 
-const workflowHelp = `Create a Buddy workflow\n\n1. Create a directory containing graph.json and optional prompt files.\n2. Run: buddy workflow validate ./graph.json\n3. Run: buddy workflow create --file ./graph.json\n\nExample graph.json:\n{
-  "id": "develop-and-review",
-  "name": "Develop and Review",
-  "version": "1.0.0",
-  "inputs": { "task": { "type": "string", "required": true } },
-  "nodes": {
-    "develop": { "agent": "developer", "prompt": "./prompts/develop.md", "timeoutSeconds": 900 },
-    "review": { "agent": "reviewer", "prompt": "./prompts/review.md", "dependsOn": ["develop"] }
-  }
-}\n\nRules:\n- id uses lowercase letters, numbers, and hyphens.\n- nodes must form a DAG; arbitrary cycles are rejected.\n- agent references an installed global Agent ID.\n- prompt paths are relative to graph.json and are copied on install.\n- Node tools may only narrow its Agent's tool allowlist.\n- Inputs are string or file and are frozen when the Run starts.\n- Outputs are dynamic; Agents finish with graph_submit.\n- Use buddy schema to locate machine-readable JSON Schemas.`;
+const workflowHelp = `Create a Buddy workflow
+
+Authoring commands:
+  buddy workflow validate ./graph.json
+  buddy workflow doctor ./graph.json
+  buddy workflow inspect <id|graph.json> [--json]
+  buddy workflow dry-run <id|graph.json> [--json]
+  buddy workflow test <id|graph.json> --fixture <fixture.json>
+  buddy workflow create --file ./graph.json
+  buddy workflow update <id> --file ./graph.json
+  buddy workflow show|export|delete <id>
+  buddy workflow diff <id> --file ./graph.json
+  buddy workflow history <id>
+  buddy workflow rollback <id> <revision>
+  buddy workflow list
+
+Graph capabilities:
+- Deterministic DAG dependencies, retry, timeout, and Tool narrowing.
+- string, file, number, integer, boolean, enum, and JSON inputs with defaults and constraints.
+- Required output contracts, media type/size checks, reviewer decision requirements, and explicit deliverables.
+- Optional durable human approval after execution.
+- Strict IDs and package-confined ./ prompt paths.
+
+Validation levels:
+- validate checks JSON Schema, DAG, paths, inputs, outputs, and deliverables.
+- doctor also checks installed Agents, Skills, Tools, and Tool permissions.
+- create/update run all dependency checks and refuse broken Workflows.
+- dry-run prints deterministic Stages without invoking a model.
+- test validates mock Node submissions from a fixture without model cost.
+
+Install Agents, Skills, and Tools before creating a Workflow. Use buddy schema for the machine-readable contract.`;
 
 const agentHelp = `Create a Buddy agent\n\n1. Create a directory containing agent.json and optional SYSTEM.md.\n2. Run: buddy agent validate ./agent.json\n3. Run: buddy agent create --file ./agent.json\n\nExample agent.json:\n{
   "id": "developer",
@@ -206,7 +379,16 @@ const toolHelp = `Create a Buddy Tool\n\nA custom Tool is an executable TypeScri
   }
 });\n\nInstall:\n  buddy tool validate ./my_tool/tool.json\n  buddy tool create --file ./my_tool/tool.json\n\nRules:\n- The manifest ID and exported Tool name must match.\n- The entry must remain inside the Tool package.\n- The entry default-exports a factory receiving Buddy-provided defineTool and Type.\n- Tool code executes with Worker permissions; install only trusted code.\n- Only Tools explicitly referenced by the active Agent/Node are loaded.\n- The whole Tool package is frozen into the Run Snapshot.`;
 
-const runHelp = `Run a workflow\n\nInteractive:\n  buddy                         Select a workflow, fill inputs, open Run Center\n  buddy run <workflow>          Skip workflow selection\n  buddy attach <run-id>         Reopen a Run Center\n\nAutomation:\n  buddy run <workflow> --no-ui --value name=value --file name=/path\n  buddy status <run-id> --json\n  buddy logs <run-id>\n  buddy cancel <run-id>\n\nOptions:\n- --value name=value supplies a string input; repeat for multiple values.\n- --file name=/path imports and freezes a file input; repeat as needed.\n- --no-ui rejects missing required inputs instead of prompting.\n- A successful command exits 0; validation or Run failure exits non-zero.`;
+const runHelp = `Run a workflow\n\nInteractive:\n  buddy                         Select a workflow, fill inputs, open Run Center\n  buddy run <workflow>          Skip workflow selection\n  buddy attach <run-id>         Reopen a Run Center\n\nAutomation:\n  buddy run <workflow> --no-ui --value name=value --file name=/path\n  buddy runs <workflow> --status RUNNING --json
+  buddy inspect <run-id> --json
+  buddy result <run-id> --json
+  buddy logs <run-id> --follow
+  buddy evidence <run-id> [--node <id>] --json
+  buddy artifacts <run-id> [--node <id>] --json
+  buddy artifact <run-id> <node/name> [--output <file>]
+  buddy verify <run-id> --json
+  buddy cancel <run-id>
+  buddy approve|reject|request-changes <run-id> [--comment <text>]\n\nOptions:\n- --value name=value supplies a string input; repeat for multiple values.\n- --file name=/path imports and freezes a file input; repeat as needed.\n- --no-ui rejects missing required inputs instead of prompting.\n- A successful command exits 0; validation or Run failure exits non-zero.`;
 
 const commandReference = {
   version: VERSION,
@@ -221,12 +403,19 @@ const commandReference = {
     { command: "buddy skill help", purpose: "Show Agent Skill package rules" },
     { command: "buddy skill list|validate|create|update|export|delete", purpose: "Manage Skill packages" },
     { command: "buddy workflow help", purpose: "Show Workflow authoring rules" },
-    { command: "buddy workflow list|validate|create|update|export|delete", purpose: "Manage Workflow definitions" },
+    { command: "buddy workflow list|show|validate|doctor|inspect|dry-run|test|create|update|diff|history|rollback|export|delete", purpose: "Manage and statically test Workflow definitions" },
     { command: "buddy run <id> [--value k=v] [--file k=p] [--no-ui]", purpose: "Create and execute a Run" },
+    { command: "buddy runs [workflow] [--status status] [--json]", purpose: "Find Run IDs globally or for one Workflow" },
+    { command: "buddy inspect <run-id> [--json]", purpose: "Read inputs, Nodes, errors, files, and approval" },
+    { command: "buddy result <run-id> [--json]", purpose: "Read original request and final conclusions" },
+    { command: "buddy logs|evidence <run-id> [--follow] [--node id] [--json]", purpose: "Read or follow observable execution evidence" },
+    { command: "buddy artifacts <run-id> [--node id] [--json]", purpose: "List generated files" },
+    { command: "buddy artifact <run-id> <id|node/name> [--output file]", purpose: "Print or export a generated file" },
+    { command: "buddy verify <run-id> [--json]", purpose: "Verify artifact SHA-256 checksums" },
     { command: "buddy status <run-id> --json", purpose: "Read structured Run and Node state" },
-    { command: "buddy logs <run-id>", purpose: "Read append-only events" },
     { command: "buddy attach <run-id>", purpose: "Open Run Center" },
     { command: "buddy cancel <run-id>", purpose: "Request cancellation" },
+    { command: "buddy approve|reject|request-changes <run-id> [--comment text]", purpose: "Record a durable human decision" },
     { command: "buddy schema", purpose: "Print JSON Schema directory" },
     { command: "buddy auth import-pi", purpose: "Explicitly import existing local Pi credentials" },
   ],

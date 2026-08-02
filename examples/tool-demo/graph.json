@@ -8,7 +8,9 @@
   "nodes": {
     "transform": {
       "agent": "tool-agent",
+      "agentVersion": "1.0.0",
       "prompt": "./prompt.md",
+      "outputs": { "result": { "required": true } },
       "timeoutSeconds": 180
     }
   }

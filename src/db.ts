@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-export type RunStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELED";
+export type RunStatus = "PENDING" | "RUNNING" | "WAITING_APPROVAL" | "SUCCEEDED" | "REJECTED" | "CHANGES_REQUESTED" | "FAILED" | "CANCELED";
 export type NodeStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "SKIPPED" | "CANCELED";
 
 export interface RunRow {
@@ -26,7 +26,14 @@ export interface NodeRow {
   finished_at: string | null;
   error: string | null;
   activity: string | null;
+  summary: string | null;
+  model: string | null;
+  decision: string | null;
 }
+export interface ApprovalRow { run_id: string; decision: "APPROVED" | "REJECTED" | "CHANGES_REQUESTED"; actor: string; comment: string | null; created_at: string }
+export interface AttemptRow { run_id: string; node_id: string; number: number; status: string; started_at: string; finished_at: string | null; error: string | null }
+export interface ArtifactRow { id: string; run_id: string; node_id: string; attempt: number; name: string; path: string; media_type: string | null; size: number; sha256: string; created_at: string }
+export interface EventRow { sequence: number; run_id: string; type: string; node_id: string | null; data: string; created_at: string }
 
 export class BuddyDb {
   private constructor(readonly db: Database) {}
@@ -60,7 +67,15 @@ export class BuddyDb {
         sequence integer primary key autoincrement, run_id text not null, type text not null,
         node_id text, data text not null, created_at text not null
       );
+      create table if not exists approvals (
+        run_id text primary key references runs(id) on delete cascade, decision text not null,
+        actor text not null, comment text, created_at text not null
+      );
     `);
+    const nodeColumns = new Set(db.query<{ name: string }, []>("pragma table_info(nodes)").all().map((column) => column.name));
+    if (!nodeColumns.has("summary")) db.exec("alter table nodes add column summary text");
+    if (!nodeColumns.has("model")) db.exec("alter table nodes add column model text");
+    if (!nodeColumns.has("decision")) db.exec("alter table nodes add column decision text");
     return new BuddyDb(db);
   }
 
@@ -70,6 +85,31 @@ export class BuddyDb {
       .run(runId, type, nodeId ?? null, JSON.stringify(data), new Date().toISOString());
   }
   getRun(id: string) { return this.db.query<RunRow, [string]>("select * from runs where id=?").get(id); }
+  listRuns(graphId?: string, status?: string) {
+    if (graphId && status) return this.db.query<RunRow, [string, string]>("select * from runs where graph_id=? and status=? order by created_at desc").all(graphId, status);
+    if (graphId) return this.db.query<RunRow, [string]>("select * from runs where graph_id=? order by created_at desc").all(graphId);
+    if (status) return this.db.query<RunRow, [string]>("select * from runs where status=? order by created_at desc").all(status);
+    return this.db.query<RunRow, []>("select * from runs order by created_at desc").all();
+  }
   listNodes(id: string) { return this.db.query<NodeRow, [string]>("select * from nodes where run_id=? order by rowid").all(id); }
-  listEvents(id: string) { return this.db.query("select * from events where run_id=? order by sequence").all(id); }
+  listAttempts(runId: string, nodeId: string) { return this.db.query<AttemptRow, [string, string]>("select * from attempts where run_id=? and node_id=? order by number").all(runId, nodeId); }
+  listArtifacts(runId: string, nodeId?: string) {
+    return nodeId
+      ? this.db.query<ArtifactRow, [string, string]>("select * from artifacts where run_id=? and node_id=? order by created_at").all(runId, nodeId)
+      : this.db.query<ArtifactRow, [string]>("select * from artifacts where run_id=? order by created_at").all(runId);
+  }
+  listEvents(id: string) { return this.db.query<EventRow, [string]>("select * from events where run_id=? order by sequence").all(id); }
+  listEventsAfter(id: string, sequence: number) { return this.db.query<EventRow, [string, number]>("select * from events where run_id=? and sequence>? order by sequence").all(id, sequence); }
+  getArtifact(id: string) { return this.db.query<ArtifactRow, [string]>("select * from artifacts where id=?").get(id); }
+  getApproval(id: string) { return this.db.query<ApprovalRow, [string]>("select * from approvals where run_id=?").get(id); }
+  decide(id: string, decision: ApprovalRow["decision"], actor: string, comment?: string) {
+    const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
+    if (run.status !== "WAITING_APPROVAL") throw new Error(`Run is not waiting for approval: ${run.status}`);
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      this.db.query("insert into approvals values(?,?,?,?,?)").run(id, decision, actor, comment ?? null, now);
+      this.db.query("update runs set status=?,finished_at=? where id=?").run(decision === "APPROVED" ? "SUCCEEDED" : decision, now, id);
+      this.event(id, `run.${decision.toLowerCase()}`, undefined, { actor, comment });
+    })();
+  }
 }
