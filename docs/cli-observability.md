@@ -73,7 +73,7 @@ buddy verify <run-id> --json
 buddy resume <run-id> --json
 ```
 
-Resume uses the frozen Run Snapshot and inputs. An Attempt left `RUNNING` by interruption is recorded as failed, and its Node continues at the next allowed Attempt. Terminal Runs cannot be resumed.
+Resume uses the frozen Run Snapshot and inputs. An Attempt left `RUNNING` by interruption is recorded as failed; a `FAILED` Run marks its failed Node for one explicit retry. Execution continues at the next Attempt. Successful, rejected, canceled, and changes-requested Runs cannot be resumed.
 
 ## Human Decision
 

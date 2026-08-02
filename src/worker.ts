@@ -33,6 +33,8 @@ export interface Submission {
   outputs: Record<string, string>;
 }
 
+export const submissionSucceeded = (status: string) => status !== "failure";
+
 const emit = (value: unknown) => {
   let line: string;
   try { line = JSON.stringify(value); } catch { line = JSON.stringify({ type: "worker.serialization_error" }); }
@@ -49,7 +51,7 @@ export async function runWorker(jobFile: string): Promise<void> {
     label: "Submit Node Result",
     description: "Submit this workflow node's final output files. Paths must be relative to the attempt outbox directory.",
     parameters: Type.Object({
-      status: Type.String(),
+      status: Type.Union([Type.Literal("success"), Type.Literal("failure")]),
       summary: Type.String({ minLength: 1 }),
       decision: Type.Optional(Type.Union([Type.Literal("approve"), Type.Literal("changes_required"), Type.Literal("reject")])),
       findings: Type.Optional(Type.Array(Type.Object({
@@ -149,7 +151,7 @@ export async function runWorker(jobFile: string): Promise<void> {
       const last = [...session.messages].reverse().find((message) => message.role === "assistant");
       throw new Error(`Agent finished without calling graph_submit${session.agent.state.errorMessage ? `: ${session.agent.state.errorMessage}` : last ? `: ${JSON.stringify(last)}` : ""}`);
     }
-    emit({ type: "result", ok: submission.status === "success", submission });
+    emit({ type: "result", ok: submissionSucceeded(submission.status), submission });
   } finally {
     session.dispose();
   }

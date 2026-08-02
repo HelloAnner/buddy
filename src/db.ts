@@ -156,11 +156,15 @@ export class BuddyDb {
     const now = new Date().toISOString(), error = "Interrupted before resume";
     this.db.transaction(() => {
       const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
-      if (run.status !== "PENDING" && run.status !== "RUNNING") throw new Error(`Run cannot be resumed: ${run.status}`);
+      if (!(["PENDING", "RUNNING", "FAILED"] as string[]).includes(run.status)) throw new Error(`Run cannot be resumed: ${run.status}`);
+      if (run.status === "FAILED") {
+        this.db.query("update attempts set status='RETRY_REQUESTED' where run_id=? and status='FAILED' and exists (select 1 from nodes where nodes.run_id=attempts.run_id and nodes.node_id=attempts.node_id and nodes.attempt=attempts.number and nodes.status='FAILED')").run(id);
+        this.db.query("update nodes set status='PENDING',finished_at=null,activity=null where run_id=? and status='FAILED'").run(id);
+      }
       this.db.query("update attempts set status='FAILED',finished_at=?,error=? where run_id=? and status='RUNNING'").run(now, error, id);
       this.db.query("update nodes set status='PENDING',finished_at=null,error=?,activity=null where run_id=? and status='RUNNING'").run(error, id);
       this.db.query("update runs set status='PENDING',finished_at=null,error=null where id=?").run(id);
-      this.event(id, "run.resumed");
+      this.event(id, "run.resumed", undefined, { previousStatus: run.status });
     })();
   }
   decide(id: string, decision: ApprovalDecision, actor: string, comment?: string) {

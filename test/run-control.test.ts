@@ -33,3 +33,15 @@ test("turns interrupted work into a retryable pending Node", async () => {
   expect(db.listEvents("run-1").at(-1)?.type).toBe("run.resumed");
   db.close();
 });
+
+test("makes a failed Node retryable when resuming its Run", async () => {
+  const db = await runningRun();
+  db.db.query("update runs set status='FAILED' where id='run-1'").run();
+  db.db.query("update nodes set status='FAILED',error='protocol mismatch' where run_id='run-1'").run();
+  db.db.query("update attempts set status='FAILED',error='protocol mismatch' where run_id='run-1'").run();
+  db.resume("run-1");
+  expect(db.getRun("run-1")?.status).toBe("PENDING");
+  expect(db.listNodes("run-1")[0]?.status).toBe("PENDING");
+  expect(db.listAttempts("run-1", "work")[0]?.status).toBe("RETRY_REQUESTED");
+  db.close();
+});

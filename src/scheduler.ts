@@ -173,7 +173,7 @@ export class Scheduler {
     }
     if (!isAgentNode(node)) throw new Error(`Node ${nodeId} has no Agent`);
     const agent = JSON.parse(await readFile(join(this.home, "runtime", "runs", runId, "snapshot", "agents", node.agent, "agent.json"), "utf8")) as AgentDefinition;
-    const maxAttempts = (node.retry?.maxAttempts ?? 1) + this.db.listAttempts(runId, nodeId).filter((attempt) => attempt.error === "Interrupted before resume").length;
+    const maxAttempts = (node.retry?.maxAttempts ?? 1) + this.db.listAttempts(runId, nodeId).filter((attempt) => attempt.error === "Interrupted before resume" || attempt.status === "RETRY_REQUESTED").length;
     const previous = this.db.listNodes(runId).find((row) => row.node_id === nodeId)!;
     let lastError = previous.error ?? "Retry limit exhausted";
     for (let attempt = previous.attempt + 1; attempt <= maxAttempts; attempt++) {
