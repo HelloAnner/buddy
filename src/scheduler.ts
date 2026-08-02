@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BuddyDb, type NodeRow } from "./db.ts";
-import { DefinitionStore, isAgentNode, isApprovalNode, type AgentDefinition, type GraphDefinition } from "./definitions.ts";
+import { DefinitionStore, isAgentNode, isApprovalNode, type AgentDefinition, type GraphDefinition, type ResolvedDefinition } from "./definitions.ts";
 import type { Submission, WorkerJob } from "./worker.ts";
 import { SkillStore } from "./skills.ts";
+import { assertContained, assertResourceId, assertSafePackage } from "./path-safety.ts";
 
 export interface RunInput { kind: "file" | "string"; value: string }
 export type ActivityListener = (event: { type: string; runId: string; nodeId?: string; data?: unknown }) => void;
@@ -13,6 +14,17 @@ export const mediaTypeMatches = (actual: string | null, expected: string) => act
 
 async function sha256(file: string): Promise<string> {
   return createHash("sha256").update(await readFile(file)).digest("hex");
+}
+export interface SnapshotManifestResource { kind: "graph" | "agent" | "skill" | "tool"; id: string; scope: "project" | "global"; version?: string; snapshotPath: string; digest: string }
+export interface SnapshotManifest { schemaVersion: 1; resources: SnapshotManifestResource[] }
+export function validateSnapshotManifest(value: unknown): SnapshotManifest {
+  if (!value || typeof value !== "object" || (value as any).schemaVersion !== 1 || !Array.isArray((value as any).resources)) throw new Error("Invalid Snapshot manifest schema");
+  for (const resource of (value as any).resources) {
+    if (!resource || !["graph", "agent", "skill", "tool"].includes(resource.kind) || !["project", "global"].includes(resource.scope) || typeof resource.id !== "string" || typeof resource.snapshotPath !== "string" || !/^[a-f0-9]{64}$/.test(resource.digest)) throw new Error("Invalid Snapshot manifest resource");
+    assertResourceId(resource.id, "Snapshot resource ID");
+    if (resource.snapshotPath.startsWith("/") || resource.snapshotPath.split(/[\\/]/).includes("..")) throw new Error("Invalid Snapshot manifest path");
+  }
+  return value as SnapshotManifest;
 }
 async function hashDirectory(root: string): Promise<string> {
   const hash = createHash("sha256");
@@ -27,8 +39,8 @@ async function hashDirectory(root: string): Promise<string> {
 
 export class Scheduler {
   readonly store: DefinitionStore;
-  constructor(readonly home: string, readonly db: BuddyDb, readonly onEvent?: ActivityListener) {
-    this.store = new DefinitionStore(home);
+  constructor(readonly home: string, readonly db: BuddyDb, readonly onEvent?: ActivityListener, store?: DefinitionStore) {
+    this.store = store ?? new DefinitionStore(home);
   }
   private notify(type: string, runId: string, nodeId?: string, data?: unknown) {
     this.db.event(runId, type, nodeId, data);
@@ -36,18 +48,21 @@ export class Scheduler {
   }
 
   async createRun(graphId: string, supplied: Record<string, RunInput>): Promise<string> {
-    const graph = await this.store.load("graph", graphId);
-    const agents = new Map<string, AgentDefinition>();
-    const skills = new SkillStore(this.home);
+    assertResourceId(graphId, "graph ID");
+    const resolvedGraph = await this.store.resolve("graph", graphId);
+    const graph = resolvedGraph.definition;
+    const agents = new Map<string, ResolvedDefinition<AgentDefinition>>();
+    const tools = new Map<string, ResolvedDefinition>();
+    const skillStore = new SkillStore(this.home, this.store.projectHome);
+    const skills = new Map<string, Awaited<ReturnType<SkillStore["resolve"]>>>();
     for (const node of Object.values(graph.nodes)) {
       if (!isAgentNode(node)) continue;
-      if (!agents.has(node.agent)) agents.set(node.agent, await this.store.load("agent", node.agent));
-      const agent = agents.get(node.agent)!;
+      if (!agents.has(node.agent)) agents.set(node.agent, await this.store.resolve("agent", node.agent));
+      const agent = agents.get(node.agent)!.definition;
       if (node.agentVersion && node.agentVersion !== agent.version) throw new Error(`Agent ${agent.id} version ${agent.version} does not match required ${node.agentVersion}`);
-      if (node.tools?.some((tool) => !(agent.tools ?? []).includes(tool)))
-        throw new Error(`Node requests tools not allowed by agent ${agent.id}`);
-      for (const tool of agent.tools ?? []) if (!PI_BUILTIN_TOOLS.has(tool)) await this.store.load("tool", tool);
-      for (const skill of agent.skills ?? []) await skills.load(skill);
+      if (node.tools?.some((tool) => !(agent.tools ?? []).includes(tool))) throw new Error(`Node requests tools not allowed by agent ${agent.id}`);
+      for (const tool of agent.tools ?? []) if (!PI_BUILTIN_TOOLS.has(tool) && !tools.has(tool)) tools.set(tool, await this.store.resolve("tool", tool));
+      for (const skill of agent.skills ?? []) if (!skills.has(skill)) skills.set(skill, await skillStore.resolve(skill));
     }
     for (const name of Object.keys(supplied)) if (!graph.inputs?.[name]) throw new Error(`Unknown input: ${name}`);
     for (const [name, spec] of Object.entries(graph.inputs ?? {})) {
@@ -60,13 +75,18 @@ export class Scheduler {
     const runDir = join(this.home, "runtime", "runs", runId);
     const snapshot = join(runDir, "snapshot");
     await mkdir(join(runDir, "inputs"), { recursive: true });
-    await cp(dirname(this.store.file("graph", graph.id)), join(snapshot, "graph"), { recursive: true });
-    for (const agent of agents.values()) {
-      await cp(dirname(this.store.file("agent", agent.id)), join(snapshot, "agents", agent.id), { recursive: true });
-      for (const skill of agent.skills ?? []) await cp(join(this.home, "definitions", "skills", skill), join(snapshot, "skills", skill), { recursive: true });
-      for (const tool of agent.tools ?? []) if (!PI_BUILTIN_TOOLS.has(tool))
-        await cp(dirname(this.store.file("tool", tool)), join(snapshot, "tools", tool), { recursive: true });
-    }
+    const resources: Array<{ kind: "graph" | "agent" | "skill" | "tool"; id: string; scope: "project" | "global"; version?: string; source: string; target: string }> = [];
+    const add = async (kind: "graph" | "agent" | "skill" | "tool", id: string, scope: "project" | "global", source: string, target: string, version?: string) => {
+      assertResourceId(id, `${kind} ID`);
+      const destination = join(snapshot, target); assertContained(snapshot, destination, "Snapshot destination"); await assertSafePackage(source);
+      await cp(source, destination, { recursive: true }); await assertSafePackage(destination); resources.push({ kind, id, scope, version, source, target });
+    };
+    await add("graph", graph.id, resolvedGraph.scope, resolvedGraph.packageRoot, "graph", graph.version);
+    for (const resolved of agents.values()) await add("agent", resolved.id, resolved.scope, resolved.packageRoot, `agents/${resolved.id}`, resolved.definition.version);
+    for (const resolved of skills.values()) await add("skill", resolved.id, resolved.scope, resolved.packageRoot, `skills/${resolved.id}`);
+    for (const resolved of tools.values()) await add("tool", resolved.id, resolved.scope, resolved.packageRoot, `tools/${resolved.id}`, (resolved.definition as { version: string }).version);
+    const manifest = validateSnapshotManifest({ schemaVersion: 1, resources: await Promise.all(resources.map(async ({ source: _source, target, ...resource }) => ({ ...resource, snapshotPath: target, digest: await hashDirectory(join(snapshot, target)) }))) });
+    await writeFile(join(snapshot, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
     const revision = await hashDirectory(snapshot);
     const inputManifest: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(graph.inputs ?? {})) {
@@ -96,9 +116,9 @@ export class Scheduler {
     this.db.db.transaction(() => {
       this.db.db.query("insert into runs values(?,?,?,?,?,?,?,?,?)").run(runId, graph.id, graph.version, revision, "PENDING", now, null, null, null);
       const insert = this.db.db.query("insert into nodes(run_id,node_id,agent_id,status,attempt,model) values(?,?,?,?,0,?)");
-      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, isAgentNode(node) ? node.agent : "human", "PENDING", isAgentNode(node) ? agents.get(node.agent)?.model ?? "default" : "human");
+      for (const [id, node] of Object.entries(graph.nodes)) insert.run(runId, id, isAgentNode(node) ? node.agent : "human", "PENDING", isAgentNode(node) ? agents.get(node.agent)?.definition.model ?? "default" : "human");
     })();
-    this.notify("run.created", runId, undefined, { graphId });
+    this.notify("run.created", runId, undefined, { graphId, snapshot: manifest });
     return runId;
   }
 

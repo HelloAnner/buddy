@@ -41,9 +41,9 @@ The Agent may reason, call Tools, create files, and revise its approach. The Run
 - only a validated `graph_submit` request can complete a Node;
 - only the Scheduler can commit state and unlock dependencies.
 
-## Global personal Workflow system
+## Project-aware definitions, global personal runtime
 
-Buddy is not project-local. One user installs a global CLI and keeps reusable Graphs, Agents, Skills, Tools, runtime state, workspaces, and results under `~/.buddy`.
+Buddy reads Graphs, Agents, Skills, and Tools from the nearest project `.buddy` first, then falls back to the global Buddy home (`BUDDY_HOME` or `~/.buddy`). Project mutations are the default when that scope exists; `--global` explicitly selects global authoring. Runtime state, workspaces, results, model configuration, and authentication always remain global.
 
 Different terminal processes can run different Workflows—or repeat the same Workflow—independently.
 
@@ -64,7 +64,7 @@ Every Agent receives:
 Pi SDK default coding prompt
 + Agent SYSTEM.md
 + Buddy execution protocol
-+ explicit Skills and Tools from ~/.buddy
++ explicit Skills and Tools from the frozen project/global resolution
 + Node task and frozen inputs
 ```
 

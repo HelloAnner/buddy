@@ -33,18 +33,15 @@ description: Review an upstream artifact and produce a short evidence-based verd
 ```bash
 buddy help skill
 buddy skill validate ./concise-review/SKILL.md
-buddy skill create --file ./concise-review/SKILL.md
+buddy skill create --file ./concise-review/SKILL.md       # project by default when present
 buddy skill update --file ./concise-review/SKILL.md
+# Add --global to a mutation to target the global home.
 buddy skill list
 buddy skill export concise-review
 buddy skill delete concise-review
 ```
 
-The full directory is installed under:
-
-```text
-~/.buddy/definitions/skills/concise-review/
-```
+The full directory is installed under the active project `.buddy/definitions/skills/concise-review/`, or under the global home's equivalent when no project exists or `--global` is supplied. Reads resolve project-first and each Run freezes the selected package into global runtime storage.
 
 ## Agent reference
 

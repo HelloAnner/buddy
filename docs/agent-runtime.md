@@ -12,7 +12,7 @@ There is no `local-pi`, `buddy-pi`, profile, or fallback hierarchy. Users instal
 
 - Preserve the mature Pi coding harness behavior without depending on a local Pi installation.
 - Give every Agent a reusable role, model, Tool allowlist, and Skill set.
-- Keep all Buddy-owned resources under `~/.buddy`.
+- Keep runtime state, models, and credentials in the global Buddy home while allowing reviewable project definitions under `.buddy`.
 - Ensure Graph execution does not change when a user's unrelated `~/.pi` configuration changes.
 - Keep the runtime small enough to understand and reproduce.
 
@@ -27,7 +27,7 @@ Pi SDK AgentSession
     ├── Pi SDK default system prompt
     ├── Agent SYSTEM.md
     ├── Buddy execution/submission protocol
-    ├── Agent Skills from ~/.buddy
+    ├── Agent Skills from the frozen project/global resolution
     ├── explicit active Tools
     └── Node task and frozen inputs
 ```
@@ -97,10 +97,10 @@ Buddy never implicitly discovers resources from `~/.pi`.
 
 | Resource | Buddy source |
 |---|---|
-| Graphs | `~/.buddy/definitions/graphs/` |
-| Agents | `~/.buddy/definitions/agents/` |
-| Skills | `~/.buddy/definitions/skills/` |
-| Tools | Buddy built-ins and explicitly installed Buddy Tools |
+| Graphs | nearest project `.buddy/definitions/graphs/`, then global fallback |
+| Agents | nearest project `.buddy/definitions/agents/`, then global fallback |
+| Skills | nearest project `.buddy/definitions/skills/`, then global fallback |
+| Tools | Buddy built-ins plus project-first/global-fallback Buddy Tools |
 | Auth | `~/.buddy/runtime/pi/auth.json` or provider environment variables |
 | Models | Pi SDK catalog plus `~/.buddy/runtime/pi/models.json` |
 | Sessions/logs | Current Run's Attempt directory |

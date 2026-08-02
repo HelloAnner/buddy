@@ -4,18 +4,29 @@ import { createHash } from "node:crypto";
 import { chmod, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { buddyHome } from "./paths.ts";
+import { buddyContext } from "./paths.ts";
 import { BuddyDb } from "./db.ts";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { DefinitionStore, isAgentNode, isApprovalNode, readDefinition, writeSchemas, type DefinitionKind, type GraphDefinition, type GraphDiagnostic } from "./definitions.ts";
-import { Scheduler, type RunInput } from "./scheduler.ts";
+import { Scheduler, validateSnapshotManifest, type RunInput } from "./scheduler.ts";
 import { readSkill, SkillStore } from "./skills.ts";
 import { runTui } from "./tui.ts";
 
 const VERSION = "0.1.0";
 const args = process.argv.slice(2);
-const home = buddyHome();
+const context = await buddyContext();
+const home = context.globalHome;
+const definitionStore = (forceGlobal = false) => new DefinitionStore(home, context.projectHome, forceGlobal ? home : undefined);
+const skillStore = (forceGlobal = false) => new SkillStore(home, context.projectHome, forceGlobal ? home : undefined);
 
+async function initProject() {
+  const projectHome = join(context.cwd, ".buddy");
+  await Promise.all(["graphs", "agents", "skills", "tools"].map((kind) => mkdir(join(projectHome, "definitions", kind), { recursive: true })));
+  const create = (file: string, content: string) => writeFile(file, content, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+  await create(join(projectHome, "config.json"), "{}\n");
+  await create(join(projectHome, ".gitignore"), "runtime/\nlogs/\nschemas/\ndefinitions/**/.history/\nstate.db*\nauth.json\nmodels.json\n.env*\n*.token\n*.key\n");
+  return projectHome;
+}
 async function initHome() {
   await Promise.all(["definitions/graphs", "definitions/agents", "definitions/skills", "definitions/tools", "runtime/runs", "runtime/pi", "logs"]
     .map((path) => mkdir(join(home, path), { recursive: true })));
@@ -41,9 +52,12 @@ const activeRun = (status?: string) => status === "PENDING" || status === "RUNNI
 const evidenceEvent = (type: string) => type.startsWith("tool.") || type.startsWith("agent.") || type.startsWith("model.") || type.startsWith("worker.") || type.startsWith("gate.") || type === "node.submitted" || ["run.approved", "run.rejected", "run.changes_requested"].includes(type);
 async function runInspection(db: BuddyDb, id: string) {
   const run = db.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
-  const inputFile = join(home, "runtime", "runs", id, "inputs.json");
-  const inputs = JSON.parse(await readFile(inputFile, "utf8"));
-  return { run, inputs, nodes: db.listNodes(id), approval: db.getApproval(id), approvalGates: db.listApprovalGates(id), artifacts: db.listArtifacts(id) };
+  const runDir = join(home, "runtime", "runs", id);
+  const inputs = JSON.parse(await readFile(join(runDir, "inputs.json"), "utf8"));
+  let snapshot: unknown = null;
+  try { snapshot = validateSnapshotManifest(JSON.parse(await readFile(join(runDir, "snapshot", "manifest.json"), "utf8"))); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  return { run, inputs, nodes: db.listNodes(id), approval: db.getApproval(id), approvalGates: db.listApprovalGates(id), artifacts: db.listArtifacts(id), snapshot };
 }
 function printEvent(event: { sequence: number; created_at: string; node_id: string | null; type: string; data: string }, json: boolean) {
   if (json) return console.log(JSON.stringify({ ...event, data: JSON.parse(event.data) }));
@@ -76,15 +90,18 @@ function flatten(value: unknown, path = "", result: Record<string, unknown> = {}
 }
 
 async function definitions(kind: DefinitionKind, action?: string) {
-  const store = new DefinitionStore(home);
+  const store = definitionStore(args.includes("--global"));
   const noun = kind === "graph" ? "workflow" : kind;
   if (!action || action === "help") {
     console.log(kind === "graph" ? workflowHelp : kind === "agent" ? agentHelp : toolHelp); return;
   }
   switch (action) {
-    case "list":
-      for (const id of await store.list(kind)) console.log(id);
+    case "list": {
+      const items = await store.listResolved(kind);
+      if (args.includes("--json")) console.log(JSON.stringify(items.map(({ definition: _definition, ...item }) => ({ ...item, packagePath: item.packageRoot })), null, 2));
+      else for (const item of items) console.log(item.id);
       return;
+    }
     case "validate": {
       const file = args[2]; if (!file) throw new Error(`Usage: buddy ${noun} validate <file>`);
       const value = await readDefinition(kind as never, file); console.log(`Valid ${kind}: ${(value as { id: string }).id}`); return;
@@ -107,7 +124,10 @@ async function definitions(kind: DefinitionKind, action?: string) {
         }
         console.log(`Workflow fixture passed: ${graph.id}`); return;
       }
-      const report = { graph: { id: graph.id, name: graph.name, version: graph.version, description: graph.description, tags: graph.tags }, inputs: graph.inputs ?? {}, stages: stages.map((nodes, index) => ({ stage: index + 1, nodes: nodes.map((id) => ({ id, ...graph.nodes[id] })) })), deliverables: graph.deliverables ?? [], approval: graph.approval, diagnostics };
+      const graphResolution = await Bun.file(target).exists() ? { scope: "external", file: target } : (() => store.resolve("graph", target))();
+      const resolvedGraph = await graphResolution;
+      const resolution = "definition" in resolvedGraph ? { graph: { scope: resolvedGraph.scope, file: resolvedGraph.file, packagePath: resolvedGraph.packageRoot }, dependencies: diagnostics.filter((item) => item.scope).map((item) => ({ resource: item.resource, scope: item.scope, message: item.message })) } : { graph: resolvedGraph, dependencies: diagnostics.filter((item) => item.scope) };
+      const report = { graph: { id: graph.id, name: graph.name, version: graph.version, description: graph.description, tags: graph.tags }, resolution, inputs: graph.inputs ?? {}, stages: stages.map((nodes, index) => ({ stage: index + 1, nodes: nodes.map((id) => ({ id, ...graph.nodes[id] })) })), deliverables: graph.deliverables ?? [], approval: graph.approval, diagnostics };
       if (args.includes("--json")) console.log(JSON.stringify(report, null, 2));
       else {
         console.log(`${graph.name ?? graph.id} · ${graph.version}${graph.description ? `\n${graph.description}` : ""}\n\nInputs\n${Object.entries(graph.inputs ?? {}).map(([name, spec]) => `  ${name}  ${spec.type}${spec.required ? "  required" : spec.default !== undefined ? `  default=${JSON.stringify(spec.default)}` : ""}`).join("\n") || "  None"}\n\nExecution plan`);
@@ -154,10 +174,11 @@ async function definitions(kind: DefinitionKind, action?: string) {
 }
 
 async function skills(action?: string) {
-  const store = new SkillStore(home);
+  const store = skillStore(args.includes("--global"));
   if (!action || action === "help") { console.log(skillHelp); return; }
   switch (action) {
-    case "list": for (const id of await store.list()) console.log(id); return;
+    case "list": { const items = await store.listResolved(); if (args.includes("--json")) console.log(JSON.stringify(items.map(({ baseDir: _base, ...item }) => item), null, 2)); else for (const item of items) console.log(item.id); return; }
+    case "show": { const id = args[2]; if (!id) throw new Error("Usage: buddy skill show <id> [--json]"); const item = await store.resolve(id); const content = await readFile(item.file, "utf8"); console.log(args.includes("--json") ? JSON.stringify({ ...item, content }, null, 2) : content); return; }
     case "validate": {
       const file = args[2]; if (!file) throw new Error("Usage: buddy skill validate <SKILL.md>");
       console.log(`Valid skill: ${(await readSkill(file)).name}`); return;
@@ -173,18 +194,18 @@ async function skills(action?: string) {
 }
 
 async function run(graphArg?: string) {
-  await initHome(); const db = await BuddyDb.open(home); const store = new DefinitionStore(home);
+  await initHome(); const db = await BuddyDb.open(home); const store = definitionStore();
   const preset = { ...pairs(repeated("--value"), "string"), ...pairs(repeated("--file"), "file") };
   try {
     if (args.includes("--no-ui")) {
       if (!graphArg) throw new Error("--no-ui requires a workflow ID");
       const json = args.includes("--json");
-      const scheduler = new Scheduler(home, db, (event) => { if (event.type !== "node.activity") console.log(json ? JSON.stringify(event) : `${event.type}${event.nodeId ? ` ${event.nodeId}` : ""}`); });
+      const scheduler = new Scheduler(home, db, (event) => { if (event.type !== "node.activity") console.log(json ? JSON.stringify(event) : `${event.type}${event.nodeId ? ` ${event.nodeId}` : ""}`); }, store);
       const runId = await scheduler.createRun(graphArg, preset); console.log(json ? JSON.stringify({ type: "run.accepted", runId }) : `Run ${runId}`); await scheduler.execute(runId); return;
     }
     await runTui(db, store, {
       start: async (graphId, inputs, onEvent) => {
-        const scheduler = new Scheduler(home, db, onEvent); const runId = await scheduler.createRun(graphId, inputs);
+        const scheduler = new Scheduler(home, db, onEvent, store); const runId = await scheduler.createRun(graphId, inputs);
         return { runId, execution: scheduler.execute(runId) };
       },
       cancel: async (runId) => db.cancel(runId),
@@ -202,8 +223,9 @@ async function main() {
   await initHome();
   switch (args[0]) {
     case undefined: return run();
-    case "init": console.log(`Initialized ${home}`); return;
-    case "home": console.log(home); return;
+    case "init": { const initialized = args.includes("--project") ? await initProject() : home; console.log(`Initialized ${initialized}`); return; }
+    case "context": console.log(args.includes("--json") ? JSON.stringify(context, null, 2) : `Definitions: ${context.activeDefinitionHome}\nRuntime: ${context.runtimeHome}`); return;
+    case "home": console.log(args.includes("--json") ? JSON.stringify(context, null, 2) : context.globalHome); return;
     case "version": console.log(`buddy ${VERSION}`); return;
     case "workflow": return definitions("graph", args[1]);
     case "agent": return definitions("agent", args[1]);
@@ -214,7 +236,7 @@ async function main() {
       const id = args[1]; if (!id) throw new Error("Usage: buddy attach <run-id>");
       const db = await BuddyDb.open(home); const runRow = db.getRun(id); if (!runRow) { db.close(); throw new Error(`Unknown run: ${id}`); }
       const graph = JSON.parse(await readFile(join(home, "runtime", "runs", id, "snapshot", "graph", "graph.json"), "utf8"));
-      const store = new DefinitionStore(home);
+      const store = definitionStore();
       await runTui(db, store, {
         start: async () => { throw new Error("Attach cannot start a Run"); }, cancel: async () => {},
         decide: async (runId, decision) => {
@@ -343,7 +365,7 @@ const help = `buddy ${VERSION} — deterministic Agent workflows\n\nUsage:\n  bu
   buddy artifact <run-id> <name>     Print or export a generated file
   buddy verify <run-id>              Verify generated file checksums
   buddy status <run-id> [--json]     Structured Run state
-  buddy attach <run-id>              Open a Run Center\n  buddy cancel <run-id>              Cancel an active Run\n  buddy resume <run-id>              Resume an interrupted Run\n  buddy approve <run-id>             Approve a Gate and continue\n  buddy reject <run-id>              Reject a waiting Run\n  buddy request-changes <run-id>     Request changes on a waiting Run\n  buddy auth import-pi               Import local Pi credentials\n  buddy init | home | schema | version\n\nHelp for humans and coding agents:\n  buddy help ai                      Complete authoring and lifecycle guide\n  buddy help workflow               Workflow JSON rules and example\n  buddy help agent                  Agent JSON rules and example\n  buddy help tool                   Tool package rules and example\n  buddy help skill                  Skill package rules\n  buddy help run                    Run options and automation\n  buddy help --json                  Machine-readable command reference`;
+  buddy attach <run-id>              Open a Run Center\n  buddy cancel <run-id>              Cancel an active Run\n  buddy resume <run-id>              Resume an interrupted Run\n  buddy approve <run-id>             Approve a Gate and continue\n  buddy reject <run-id>              Reject a waiting Run\n  buddy request-changes <run-id>     Request changes on a waiting Run\n  buddy auth import-pi               Import local Pi credentials\n  buddy init [--project] | context [--json] | home [--json] | schema | version\n    home prints the backward-compatible global runtime/auth home; context labels active definitions.\n\nHelp for humans and coding agents:\n  buddy help ai                      Complete authoring and lifecycle guide\n  buddy help workflow               Workflow JSON rules and example\n  buddy help agent                  Agent JSON rules and example\n  buddy help tool                   Tool package rules and example\n  buddy help skill                  Skill package rules\n  buddy help run                    Run options and automation\n  buddy help --json                  Machine-readable command reference`;
 
 const workflowHelp = `Create a Buddy workflow
 
@@ -353,8 +375,8 @@ Authoring commands:
   buddy workflow inspect <id|graph.json> [--json]
   buddy workflow dry-run <id|graph.json> [--json]
   buddy workflow test <id|graph.json> --fixture <fixture.json>
-  buddy workflow create --file ./graph.json
-  buddy workflow update <id> --file ./graph.json
+  buddy workflow create --file ./graph.json [--global]
+  buddy workflow update <id> --file ./graph.json [--global]
   buddy workflow show|export|delete <id>
   buddy workflow diff <id> --file ./graph.json
   buddy workflow history <id>
@@ -375,9 +397,9 @@ Validation levels:
 - dry-run prints deterministic Stages without invoking a model.
 - test validates mock Node submissions from a fixture without model cost.
 
-Install Agents, Skills, and Tools before creating a Workflow. Use buddy schema for the machine-readable contract.`;
+Reads resolve the nearest project .buddy first and then global definitions. Mutations default to the project when present; pass --global to write global definitions. Runtime and credentials always remain global. Install dependencies before creating a Workflow. Use buddy schema for the machine-readable contract.`;
 
-const agentHelp = `Create a Buddy agent\n\n1. Create a directory containing agent.json and optional SYSTEM.md.\n2. Run: buddy agent validate ./agent.json\n3. Run: buddy agent create --file ./agent.json\n\nExample agent.json:\n{
+const agentHelp = `Create a Buddy agent\n\n1. Create a directory containing agent.json and optional SYSTEM.md.\n2. Run: buddy agent validate ./agent.json\n3. Run: buddy agent create --file ./agent.json [--global]\n\nExample agent.json:\n{
   "id": "developer",
   "name": "Developer",
   "version": "1.0.0",
@@ -385,9 +407,9 @@ const agentHelp = `Create a Buddy agent\n\n1. Create a directory containing agen
   "thinkingLevel": "medium",
   "systemPrompt": "./SYSTEM.md",
   "tools": ["read", "grep", "find", "ls", "write", "edit", "bash"]
-}\n\nRules:\n- Agent definitions are global and reusable across workflows.\n- Every Agent inherits the bundled Pi SDK default prompt; systemPrompt is appended after it.\n- Buddy does not automatically load ~/.pi; all resources come from ~/.buddy.\n- model is default or provider/model.\n- systemPrompt is relative to agent.json and copied on install.\n- tools define maximum permissions; a Graph Node cannot add more.\n- skills reference <BUDDY_HOME>/definitions/skills/<id>/SKILL.md.\n- graph_submit is injected by Buddy automatically.`;
+}\n\nRules:\n- Agent definitions are resolved from the nearest project .buddy first, then the global home.\n- Mutations default to the project when present; pass --global to modify global definitions.\n- Every Agent inherits the bundled Pi SDK default prompt; systemPrompt is appended after it.\n- Buddy does not automatically load ~/.pi; definitions come from project/global Buddy homes while runtime credentials stay global.\n- model is default or provider/model.\n- systemPrompt is relative to agent.json and copied on install.\n- tools define maximum permissions; a Graph Node cannot add more.\n- skills resolve project-first with global fallback.\n- graph_submit is injected by Buddy automatically.`;
 
-const skillHelp = `Create a Buddy Skill\n\nA Skill follows the Agent Skills standard:\n  my-skill/SKILL.md\n  my-skill/scripts/\n  my-skill/references/\n\nSKILL.md starts with YAML frontmatter:\n---\nname: my-skill\ndescription: What it does and when the Agent should use it.\n---\n\n# Instructions\n...\n\nCommands:\n  buddy skill validate ./my-skill/SKILL.md\n  buddy skill create --file ./my-skill/SKILL.md\n  buddy skill update --file ./my-skill/SKILL.md\n  buddy skill list|export|delete\n\nThe complete Skill directory is copied into ~/.buddy and frozen into Runs that reference it.`;
+const skillHelp = `Create a Buddy Skill\n\nA Skill follows the Agent Skills standard:\n  my-skill/SKILL.md\n  my-skill/scripts/\n  my-skill/references/\n\nSKILL.md starts with YAML frontmatter:\n---\nname: my-skill\ndescription: What it does and when the Agent should use it.\n---\n\n# Instructions\n...\n\nCommands:\n  buddy skill validate ./my-skill/SKILL.md\n  buddy skill create --file ./my-skill/SKILL.md [--global]\n  buddy skill update --file ./my-skill/SKILL.md [--global]\n  buddy skill list|show|export|delete\n\nSkills resolve project-first with global fallback. Mutations default to the project when present; pass --global for global storage. The selected package is frozen into the global Run Snapshot; runtime and credentials never enter the project.`;
 
 const toolHelp = `Create a Buddy Tool\n\nA custom Tool is an executable TypeScript package:\n  my_tool/tool.json\n  my_tool/index.ts\n\ntool.json:\n{
   "id": "business_query",
@@ -404,7 +426,7 @@ const toolHelp = `Create a Buddy Tool\n\nA custom Tool is an executable TypeScri
   async execute(_id, params) {
     return { content: [{ type: "text", text: params.query }], details: {} };
   }
-});\n\nInstall:\n  buddy tool validate ./my_tool/tool.json\n  buddy tool create --file ./my_tool/tool.json\n\nRules:\n- The manifest ID and exported Tool name must match.\n- The entry must remain inside the Tool package.\n- The entry default-exports a factory receiving Buddy-provided defineTool and Type.\n- Tool code executes with Worker permissions; install only trusted code.\n- Only Tools explicitly referenced by the active Agent/Node are loaded.\n- The whole Tool package is frozen into the Run Snapshot.`;
+});\n\nInstall:\n  buddy tool validate ./my_tool/tool.json\n  buddy tool create --file ./my_tool/tool.json [--global]\n\nRules:\n- The manifest ID and exported Tool name must match.\n- The entry must remain inside the Tool package.\n- The entry default-exports a factory receiving Buddy-provided defineTool and Type.\n- Tool code executes with Worker permissions; install only trusted code.\n- Only Tools explicitly referenced by the active Agent/Node are loaded.\n- Tools resolve project-first with global fallback; mutations default to the project and --global selects global storage.\n- Runtime/auth remain global, and the selected package is frozen into the global Run Snapshot.`;
 
 const runHelp = `Run a workflow\n\nInteractive:\n  buddy                         Select a workflow, fill inputs, open Run Center\n  buddy run <workflow>          Skip workflow selection\n  buddy attach <run-id>         Reopen a Run Center\n\nAutomation:\n  buddy run <workflow> --no-ui --json --value name=value --file name=/path\n  buddy resume <run-id> --json
   buddy runs <workflow> --status RUNNING --json
@@ -421,18 +443,20 @@ const runHelp = `Run a workflow\n\nInteractive:\n  buddy                        
 
 const commandReference = {
   version: VERSION,
-  home: "~/.buddy (override with BUDDY_HOME)",
+  home: "nearest project .buddy definitions, then global ~/.buddy (override global with BUDDY_HOME); runtime/auth always global",
   commands: [
     { command: "buddy", purpose: "Select and run a workflow in TUI" },
     { command: "buddy init", purpose: "Initialize global storage and schemas" },
+    { command: "buddy init --project", purpose: "Initialize a safe project definitions tree without runtime or credentials" },
+    { command: "buddy context --json", purpose: "Report cwd, project/global homes, runtime home, and definition search order" },
     { command: "buddy agent help", purpose: "Show Agent authoring rules" },
-    { command: "buddy agent list|validate|create|update|export|delete", purpose: "Manage Agent definitions" },
+    { command: "buddy agent list|validate|create|update|export|delete [--global]", purpose: "Read project-first/global-fallback Agents or manage the selected write scope" },
     { command: "buddy tool help", purpose: "Show executable Tool package rules" },
-    { command: "buddy tool list|validate|create|update|export|delete", purpose: "Manage Tool packages" },
+    { command: "buddy tool list|validate|create|update|export|delete [--global]", purpose: "Read project-first/global-fallback Tools or manage the selected write scope" },
     { command: "buddy skill help", purpose: "Show Agent Skill package rules" },
-    { command: "buddy skill list|validate|create|update|export|delete", purpose: "Manage Skill packages" },
+    { command: "buddy skill list|show|validate|create|update|export|delete [--global]", purpose: "Read merged or manage scoped Skill packages" },
     { command: "buddy workflow help", purpose: "Show Workflow authoring rules" },
-    { command: "buddy workflow list|show|validate|doctor|inspect|dry-run|test|create|update|diff|history|rollback|export|delete", purpose: "Manage and statically test Workflow definitions" },
+    { command: "buddy workflow list|show|validate|doctor|inspect|dry-run|test|create|update|diff|history|rollback|export|delete [--global]", purpose: "Read project-first/global-fallback definitions or manage the selected write scope" },
     { command: "buddy run <id> [--value k=v] [--file k=p] [--no-ui] [--json]", purpose: "Create and execute a Run" },
     { command: "buddy runs [workflow] [--status status] [--json]", purpose: "Find Run IDs globally or for one Workflow" },
     { command: "buddy inspect <run-id> [--json]", purpose: "Read inputs, Nodes, errors, files, and approval" },
