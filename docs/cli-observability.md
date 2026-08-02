@@ -5,12 +5,12 @@ Every TUI capability has a command/JSON counterpart for shell automation and cod
 ## Trigger a Workflow
 
 ```bash
-buddy run <workflow> --no-ui \
+buddy run <workflow> --no-ui --json \
   --value task="..." \
   --file requirements=/path/requirements.md
 ```
 
-The command prints the Run ID, streams lifecycle events, waits for DAG execution to finish, and exits non-zero on execution failure. A configured approval gate returns after reaching `WAITING_APPROVAL`; approval is a separate durable command.
+The command prints the Run ID, streams lifecycle events, waits for DAG execution to finish, and exits non-zero on execution failure. With `--json`, every line is an independent JSON event. A configured approval gate returns after reaching `WAITING_APPROVAL`; approval is a separate durable command.
 
 ## Find Runs
 
@@ -50,7 +50,7 @@ buddy evidence <run-id> --node review
 buddy evidence <run-id> --node review --json
 ```
 
-The event stream contains Node lifecycle, Tool Call IDs, Tool names, validated arguments, complete bounded Tool results, observable Agent text, structured `graph_submit`, retries, errors, and approval events. `--json` is newline-delimited JSON suitable for streaming consumers.
+`logs` contains the complete lifecycle stream. `evidence` filters it to Tool calls/results, observable Agent messages, model/Worker events, structured submissions, and approval decisions. `--json` is newline-delimited JSON suitable for streaming consumers.
 
 Buddy does not claim to expose a provider's hidden token-by-token chain-of-thought. Auditability comes from frozen prompts and inputs, observable Agent messages, Tool evidence, summaries, findings, artifacts, and human decisions.
 
@@ -66,6 +66,14 @@ buddy verify <run-id> --json
 ```
 
 `artifact` prints text files or exports any file. `verify` recalculates SHA-256 for every committed Artifact and exits non-zero on mismatch.
+
+## Resume an Interrupted Run
+
+```bash
+buddy resume <run-id> --json
+```
+
+Resume uses the frozen Run Snapshot and inputs. An Attempt left `RUNNING` by interruption is recorded as failed, and its Node continues at the next allowed Attempt. Terminal Runs cannot be resumed.
 
 ## Human Decision
 

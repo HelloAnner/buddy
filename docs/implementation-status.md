@@ -16,7 +16,7 @@
 - Required output contracts, media type/size enforcement, decision requirements, and explicit deliverables.
 - Custom Tool manifest, install, Snapshot, and Worker loading pipeline.
 - Agent Skill frontmatter validation, CRUD commands, Snapshot, and progressive runtime loading.
-- DAG validation, dependency scheduling, parallel ready Nodes, retry, timeout, and cancellation.
+- DAG validation, dependency scheduling, parallel ready Nodes, retry, timeout, truthful cancellation, and interrupted-Run resume from frozen Snapshots.
 - SQLite Run, Node, Attempt, Artifact, and Event state.
 - Frozen Run definitions and imported inputs.
 - Isolated Attempt directories.
@@ -33,8 +33,8 @@
 - Safe owner cancellation confirmation and attach/quit behavior.
 - Event-driven owner updates and low-frequency polling for attached Runs.
 - Keyboard help and ANSI-width-safe responsive rendering.
-- Command/JSON Run execution; Workflow/status Run discovery; comprehensive inspection and final results.
-- Followable NDJSON evidence stream with Node filters, Tool calls/results, Agent text, submissions, retries, and errors.
+- Command/NDJSON Run execution; Workflow/status Run discovery; comprehensive inspection and final results.
+- Separate followable lifecycle logs and filtered NDJSON evidence with Node filters, Tool calls/results, Agent text, submissions, retries, and errors.
 - Artifact listing, text display, export, and SHA-256 verification.
 - Real two-Agent development/review example and end-to-end execution.
 

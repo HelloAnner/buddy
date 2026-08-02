@@ -117,7 +117,7 @@ buddy run develop-and-review
 Run the same fixed Graph from automation:
 
 ```bash
-buddy run develop-and-review --no-ui \
+buddy run develop-and-review --no-ui --json \
   --value 'task=Write a small TypeScript example'
 ```
 
@@ -145,6 +145,7 @@ buddy evidence <run-id> --node review --json
 buddy artifacts <run-id>
 buddy artifact <run-id> review/review --output review.md
 buddy verify <run-id>
+buddy resume <run-id> --json
 buddy approve <run-id> --comment "Evidence reviewed"
 ```
 

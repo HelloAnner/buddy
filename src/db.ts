@@ -102,6 +102,27 @@ export class BuddyDb {
   listEventsAfter(id: string, sequence: number) { return this.db.query<EventRow, [string, number]>("select * from events where run_id=? and sequence>? order by sequence").all(id, sequence); }
   getArtifact(id: string) { return this.db.query<ArtifactRow, [string]>("select * from artifacts where id=?").get(id); }
   getApproval(id: string) { return this.db.query<ApprovalRow, [string]>("select * from approvals where run_id=?").get(id); }
+  cancel(id: string) {
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
+      if (run.status !== "PENDING" && run.status !== "RUNNING") throw new Error(`Run cannot be canceled: ${run.status}`);
+      this.db.query("update runs set status='CANCELED',finished_at=? where id=?").run(now, id);
+      this.db.query("update nodes set status='CANCELED',finished_at=? where run_id=? and status in ('PENDING','RUNNING')").run(now, id);
+      this.event(id, "run.cancel_requested");
+    })();
+  }
+  resume(id: string) {
+    const now = new Date().toISOString(), error = "Interrupted before resume";
+    this.db.transaction(() => {
+      const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
+      if (run.status !== "PENDING" && run.status !== "RUNNING") throw new Error(`Run cannot be resumed: ${run.status}`);
+      this.db.query("update attempts set status='FAILED',finished_at=?,error=? where run_id=? and status='RUNNING'").run(now, error, id);
+      this.db.query("update nodes set status='PENDING',finished_at=null,error=?,activity=null where run_id=? and status='RUNNING'").run(error, id);
+      this.db.query("update runs set status='PENDING',finished_at=null,error=null where id=?").run(id);
+      this.event(id, "run.resumed");
+    })();
+  }
   decide(id: string, decision: ApprovalRow["decision"], actor: string, comment?: string) {
     const run = this.getRun(id); if (!run) throw new Error(`Unknown run: ${id}`);
     if (run.status !== "WAITING_APPROVAL") throw new Error(`Run is not waiting for approval: ${run.status}`);

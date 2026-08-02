@@ -100,12 +100,14 @@ export class Scheduler {
     return runId;
   }
 
-  async execute(runId: string): Promise<void> {
+  async execute(runId: string, resume = false): Promise<void> {
     const run = this.db.getRun(runId);
     if (!run) throw new Error(`Unknown run: ${runId}`);
+    if (resume) this.db.resume(runId);
+    else if (run.status !== "PENDING") throw new Error(`Run cannot be started: ${run.status}`);
     const graph = JSON.parse(await readFile(join(this.home, "runtime", "runs", runId, "snapshot", "graph", "graph.json"), "utf8")) as GraphDefinition;
-    this.db.db.query("update runs set status='RUNNING',started_at=? where id=?").run(new Date().toISOString(), runId);
-    this.notify("run.started", runId);
+    this.db.db.query("update runs set status='RUNNING',started_at=coalesce(started_at,?) where id=? and status='PENDING'").run(new Date().toISOString(), runId);
+    this.notify(resume ? "run.restarted" : "run.started", runId);
     try {
       const completed = new Set<string>();
       while (completed.size < Object.keys(graph.nodes).length) {
@@ -119,7 +121,9 @@ export class Scheduler {
           && rows.find((row) => row.node_id === id)?.status === "PENDING"
           && (node.dependsOn ?? []).every((dependency) => completed.has(dependency)));
         if (!ready.length) throw new Error("No runnable nodes remain");
-        await Promise.all(ready.map(([id]) => this.executeNode(runId, graph, id)));
+        const results = await Promise.allSettled(ready.map(([id]) => this.executeNode(runId, graph, id)));
+        const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+        if (rejected) throw rejected.reason;
       }
       if (graph.deliverables?.length) {
         for (const reference of graph.deliverables) {
@@ -157,9 +161,10 @@ export class Scheduler {
   private async executeNode(runId: string, graph: GraphDefinition, nodeId: string): Promise<void> {
     const node = graph.nodes[nodeId];
     const agent = JSON.parse(await readFile(join(this.home, "runtime", "runs", runId, "snapshot", "agents", node.agent, "agent.json"), "utf8")) as AgentDefinition;
-    const maxAttempts = node.retry?.maxAttempts ?? 1;
-    let lastError = "Unknown failure";
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const maxAttempts = (node.retry?.maxAttempts ?? 1) + this.db.listAttempts(runId, nodeId).filter((attempt) => attempt.error === "Interrupted before resume").length;
+    const previous = this.db.listNodes(runId).find((row) => row.node_id === nodeId)!;
+    let lastError = previous.error ?? "Retry limit exhausted";
+    for (let attempt = previous.attempt + 1; attempt <= maxAttempts; attempt++) {
       const attemptDir = join(this.home, "runtime", "runs", runId, "nodes", nodeId, "attempts", String(attempt));
       await Promise.all(["input", "workspace", "outbox", "outputs", "logs", "session"].map((name) => mkdir(join(attemptDir, name), { recursive: true })));
       await cp(join(this.home, "runtime", "runs", runId, "inputs"), join(attemptDir, "input", "run"), { recursive: true });
@@ -186,6 +191,11 @@ export class Scheduler {
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
         const finished = new Date().toISOString();
+        if (this.db.getRun(runId)?.status === "CANCELED") {
+          this.db.db.query("update attempts set status='CANCELED',finished_at=?,error=? where run_id=? and node_id=? and number=?").run(finished, lastError, runId, nodeId, attempt);
+          this.db.db.query("update nodes set status='CANCELED',finished_at=?,error=? where run_id=? and node_id=?").run(finished, lastError, runId, nodeId);
+          this.notify("node.canceled", runId, nodeId, { attempt }); return;
+        }
         this.db.db.query("update attempts set status='FAILED',finished_at=?,error=? where run_id=? and node_id=? and number=?").run(finished, lastError, runId, nodeId, attempt);
         if (attempt < maxAttempts) this.notify("node.retrying", runId, nodeId, { attempt, error: lastError });
       }
@@ -217,35 +227,41 @@ export class Scheduler {
     const packagedWorker = join(dirname(process.execPath), "buddy-worker.js");
     const worker = await Bun.file(packagedWorker).exists() ? packagedWorker : join(import.meta.dir, "worker-entry.ts");
     const proc = Bun.spawn(["bun", worker, jobFile], { stdout: "pipe", stderr: "pipe", env: process.env });
+    const stderr = new Response(proc.stderr).text();
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; proc.kill(); }, (node.timeoutSeconds ?? 3600) * 1000);
     const cancellation = setInterval(() => { if (this.db.getRun(runId)?.status === "CANCELED") proc.kill(); }, 250);
-    let final: { ok: boolean; submission?: Submission } | undefined;
-    const reader = proc.stdout.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += value;
-      let newline;
-      while ((newline = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        if (!line) continue;
-        const event = JSON.parse(line) as { type: string; activity?: string; ok?: boolean; submission?: Submission; [key: string]: unknown };
-        if (event.type === "activity") {
-          this.db.db.query("update nodes set activity=? where run_id=? and node_id=?").run(event.activity ?? null, runId, nodeId);
-          this.notify("node.activity", runId, nodeId, { activity: event.activity });
-        } else if (event.type === "result") final = { ok: Boolean(event.ok), submission: event.submission };
-        else {
-          const { type, ...data } = event; this.notify(type, runId, nodeId, data);
+    let final: { ok: boolean; submission?: Submission } | undefined, code: number;
+    try {
+      const reader = proc.stdout.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += value;
+        let newline;
+        while ((newline = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+          if (!line) continue;
+          const event = JSON.parse(line) as { type: string; activity?: string; ok?: boolean; submission?: Submission; [key: string]: unknown };
+          if (event.type === "activity") {
+            this.db.db.query("update nodes set activity=? where run_id=? and node_id=?").run(event.activity ?? null, runId, nodeId);
+            this.notify("node.activity", runId, nodeId, { activity: event.activity });
+          } else if (event.type === "result") final = { ok: Boolean(event.ok), submission: event.submission };
+          else {
+            const { type, ...data } = event; this.notify(type, runId, nodeId, data);
+          }
         }
       }
+      code = await proc.exited;
+    } catch (error) {
+      proc.kill(); await proc.exited; throw error;
+    } finally {
+      clearTimeout(timeout); clearInterval(cancellation);
     }
-    const code = await proc.exited;
-    clearTimeout(timeout); clearInterval(cancellation);
     if (timedOut) throw new Error(`Node timed out after ${node.timeoutSeconds ?? 3600}s`);
     if (this.db.getRun(runId)?.status === "CANCELED") throw new Error("Run canceled");
-    if (code !== 0) throw new Error((await new Response(proc.stderr).text()).trim() || `Worker exited ${code}`);
+    if (code !== 0) throw new Error((await stderr).trim() || `Worker exited ${code}`);
     if (!final) throw new Error("Worker returned no result");
     return final;
   }
