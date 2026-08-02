@@ -9,6 +9,7 @@ import { SkillStore } from "./skills.ts";
 export interface RunInput { kind: "file" | "string"; value: string }
 export type ActivityListener = (event: { type: string; runId: string; nodeId?: string; data?: unknown }) => void;
 const PI_BUILTIN_TOOLS = new Set(["read", "write", "edit", "bash", "grep", "find", "ls", "graph_submit"]);
+export const mediaTypeMatches = (actual: string | null, expected: string) => actual?.split(";", 1)[0]?.trim().toLowerCase() === expected.split(";", 1)[0]!.trim().toLowerCase();
 
 async function sha256(file: string): Promise<string> {
   return createHash("sha256").update(await readFile(file)).digest("hex");
@@ -301,7 +302,7 @@ export class Scheduler {
       const createdAt = new Date().toISOString();
       const mediaType = Bun.file(target).type || null; const spec = contract?.[name];
       if (spec?.maxBytes && info.size > spec.maxBytes) throw new Error(`Output ${nodeId}/${name} exceeds ${spec.maxBytes} bytes`);
-      if (spec?.mediaType && mediaType !== spec.mediaType) throw new Error(`Output ${nodeId}/${name} must be ${spec.mediaType}, got ${mediaType ?? "unknown"}`);
+      if (spec?.mediaType && !mediaTypeMatches(mediaType, spec.mediaType)) throw new Error(`Output ${nodeId}/${name} must be ${spec.mediaType}, got ${mediaType ?? "unknown"}`);
       this.db.db.query("insert into artifacts values(?,?,?,?,?,?,?,?,?,?)").run(id, runId, nodeId, attempt, name, target, mediaType, info.size, digest, createdAt);
       manifest.push({ id, name, path: relative(join(attemptDir, "outputs"), target), producer: { runId, nodeId, attempt }, mediaType, size: info.size, sha256: digest, createdAt });
     }

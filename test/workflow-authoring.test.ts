@@ -4,10 +4,15 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { BuddyDb } from "../src/db.ts";
 import { DefinitionStore } from "../src/definitions.ts";
-import { Scheduler } from "../src/scheduler.ts";
+import { mediaTypeMatches, Scheduler } from "../src/scheduler.ts";
 
 const roots: string[] = [];
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
+
+test("accepts media type parameters added by runtime detection", () => {
+  expect(mediaTypeMatches("application/json;charset=utf-8", "application/json")).toBeTrue();
+  expect(mediaTypeMatches("text/markdown;charset=utf-8", "application/json")).toBeFalse();
+});
 
 test("normalizes typed inputs and applies defaults when creating a Run", async () => {
   const home = await mkdtemp(join(tmpdir(), "buddy-authoring-")); roots.push(home); const source = join(home, "source"); await mkdir(source);
